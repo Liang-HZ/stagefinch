@@ -16,6 +16,7 @@
 
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import fs from "node:fs";
@@ -33,8 +34,10 @@ import {
   printVersionLine,
   readInstalledRuntimeVersion,
   resolveCurrentVersion,
+  withNodeDirInPath,
+  resolveNpmInvocation,
 } from "../mcp/update-cli.mjs";
-import { createAutoUpdater, isMajorJump, autoUpdateDisabled } from "../mcp/auto-update.mjs";
+import { createAutoUpdater, defaultSpawnUpdater, isMajorJump, autoUpdateDisabled } from "../mcp/auto-update.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -584,6 +587,788 @@ console.log("\n\x1b[1m后台自动更新引擎（mcp/auto-update.mjs）\x1b[0m")
       check("take 提示语如实告知已在后台自动更新待下次重连生效", /有新版本 0\.58\.0/.test(msg || "") && /已在后台自动更新至 v0\.58\.0/.test(msg || ""), String(msg));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+      if (prevNew !== undefined) process.env.STAGEFINCH_NO_UPDATE_NOTIFIER = prevNew;
+      if (prevOld !== undefined) process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prevOld;
+      if (prevCI !== undefined) process.env.CI = prevCI;
+    }
+  }
+  // 5. withNodeDirInPath & resolveNpmInvocation（精简 GUI PATH + Windows CVE-2024-27980 防护）
+  console.log("\n\x1b[1mPATH 注入与 npm 调用解析（withNodeDirInPath / resolveNpmInvocation）\x1b[0m");
+  {
+    const posixStripped = withNodeDirInPath(
+      { PATH: "/usr/bin:/bin" },
+      { execPath: "/opt/nvm/versions/node/v22.12.0/bin/node", platform: "darwin" }
+    );
+    check(
+      "withNodeDirInPath(POSIX): 精简 GUI PATH 前置 node 目录",
+      posixStripped.PATH === "/opt/nvm/versions/node/v22.12.0/bin:/usr/bin:/bin",
+      posixStripped.PATH
+    );
+
+    const posixEmpty = withNodeDirInPath(
+      { PATH: "" },
+      { execPath: "/opt/node/bin/node", platform: "linux" }
+    );
+    const posixMissing = withNodeDirInPath(
+      {},
+      { execPath: "/opt/node/bin/node", platform: "linux" }
+    );
+    check(
+      "withNodeDirInPath(POSIX): 空/缺失 PATH 不产生尾随冒号（防 cwd 进 PATH）",
+      posixEmpty.PATH === "/opt/node/bin" && posixMissing.PATH === "/opt/node/bin" && !posixEmpty.PATH.endsWith(":"),
+      JSON.stringify({ empty: posixEmpty.PATH, missing: posixMissing.PATH })
+    );
+
+    const posixDirty = withNodeDirInPath(
+      { PATH: ":/usr/bin::/opt/node/bin:/bin:" },
+      { execPath: "/opt/node/bin/node", platform: "linux" }
+    );
+    check(
+      "withNodeDirInPath(POSIX): 过滤空段并把 node 目录提到首位去重",
+      posixDirty.PATH === "/opt/node/bin:/usr/bin:/bin",
+      posixDirty.PATH
+    );
+
+    const posixAlreadyFirst = withNodeDirInPath(
+      { PATH: "/opt/node/bin:/usr/bin:/bin" },
+      { execPath: "/opt/node/bin/node", platform: "darwin" }
+    );
+    check(
+      "withNodeDirInPath(POSIX): 已在首位时不重复前置",
+      posixAlreadyFirst.PATH === "/opt/node/bin:/usr/bin:/bin",
+      posixAlreadyFirst.PATH
+    );
+
+    const winCase = withNodeDirInPath(
+      { Path: "C:\\Windows\\System32;C:\\Windows" },
+      { execPath: "C:\\Program Files\\nodejs\\node.exe", platform: "win32" }
+    );
+    const winPathKeys = Object.keys(winCase).filter((k) => k.toLowerCase() === "path");
+    check(
+      "withNodeDirInPath(win32): 保留原有 Path 键大小写，不制造重复 PATH 键",
+      winPathKeys.length === 1 &&
+        winPathKeys[0] === "Path" &&
+        winCase.Path === "C:\\Program Files\\nodejs;C:\\Windows\\System32;C:\\Windows",
+      JSON.stringify({ winPathKeys, Path: winCase.Path })
+    );
+
+    const winAlreadyFirst = withNodeDirInPath(
+      { Path: "c:\\program files\\nodejs;C:\\Windows\\System32" },
+      { execPath: "C:\\Program Files\\nodejs\\node.exe", platform: "win32" }
+    );
+    check(
+      "withNodeDirInPath(win32): 首位大小写不敏感去重",
+      winAlreadyFirst.Path === "c:\\program files\\nodejs;C:\\Windows\\System32",
+      winAlreadyFirst.Path
+    );
+
+    // resolveNpmInvocation: POSIX sibling npm
+    const posixSibling = resolveNpmInvocation({
+      cmd: "npm",
+      args: ["--version"],
+      execPath: "/opt/node/bin/node",
+      platform: "darwin",
+      env: { PATH: "/usr/bin:/bin" },
+      existsSync: (p) => p === "/opt/node/bin/npm",
+    });
+    check(
+      "resolveNpmInvocation(POSIX): 优先同目录 npm 并注入 PATH",
+      posixSibling.cmd === "/opt/node/bin/npm" &&
+        posixSibling.args.join(" ") === "--version" &&
+        posixSibling.env.PATH.startsWith("/opt/node/bin:"),
+      JSON.stringify(posixSibling)
+    );
+
+    // resolveNpmInvocation: POSIX fallback npm-cli.js
+    const posixCli = resolveNpmInvocation({
+      cmd: "npm",
+      args: ["exec", "--yes"],
+      execPath: "/opt/node/bin/node",
+      platform: "linux",
+      env: { PATH: "/usr/bin:/bin" },
+      existsSync: (p) => p === "/opt/node/lib/node_modules/npm/bin/npm-cli.js",
+    });
+    check(
+      "resolveNpmInvocation(POSIX): 同目录无 npm 时回落 ../lib/node_modules/npm/bin/npm-cli.js",
+      posixCli.cmd === "/opt/node/bin/node" &&
+        posixCli.args[0] === "/opt/node/lib/node_modules/npm/bin/npm-cli.js" &&
+        posixCli.args[1] === "exec",
+      JSON.stringify(posixCli)
+    );
+
+    // resolveNpmInvocation: POSIX bare fallback
+    const posixBare = resolveNpmInvocation({
+      cmd: "npm",
+      args: ["--version"],
+      execPath: "/opt/node/bin/node",
+      platform: "linux",
+      env: { PATH: "/usr/bin:/bin" },
+      existsSync: () => false,
+    });
+    check(
+      "resolveNpmInvocation(POSIX): 都找不到时回落裸 npm",
+      posixBare.cmd === "npm" && posixBare.args[0] === "--version",
+      JSON.stringify(posixBare)
+    );
+
+    // resolveNpmInvocation: Windows npm-cli.js (zero cmd.exe / zero EINVAL)
+    const winCli = resolveNpmInvocation({
+      cmd: "npm.cmd",
+      args: ["exec", "--yes", "--package=stagefinch@0.66.1"],
+      execPath: "C:\\Program Files\\nodejs\\node.exe",
+      platform: "win32",
+      env: { Path: "C:\\Windows\\System32" },
+      existsSync: (p) => p === "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js",
+    });
+    check(
+      "resolveNpmInvocation(win32): 优先直接 node.exe + npm-cli.js（shell:false，零 cmd.exe / EINVAL）",
+      winCli.cmd === "C:\\Program Files\\nodejs\\node.exe" &&
+        winCli.args[0] === "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js" &&
+        winCli.args[1] === "exec" &&
+        winCli.options.shell === false &&
+        winCli.env.Path.startsWith("C:\\Program Files\\nodejs;"),
+      JSON.stringify(winCli)
+    );
+
+    // resolveNpmInvocation: Windows fallback cmd.exe /d /s /c
+    const winFallback = resolveNpmInvocation({
+      cmd: "npm.cmd",
+      args: ["exec", "--yes", "--package=stagefinch@0.66.1"],
+      execPath: "C:\\Volta\\bin\\node.exe",
+      platform: "win32",
+      env: { Path: "C:\\Windows\\System32", ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+      existsSync: (p) => p === "C:\\Volta\\bin\\npm.cmd",
+    });
+    check(
+      "resolveNpmInvocation(win32): 无 npm-cli.js 时回落 cmd.exe /d /s /c + windowsVerbatimArguments",
+      winFallback.cmd === "C:\\Windows\\System32\\cmd.exe" &&
+        winFallback.args[0] === "/d" &&
+        winFallback.args[1] === "/s" &&
+        winFallback.args[2] === "/c" &&
+        winFallback.args[3].includes("C:\\Volta\\bin\\npm.cmd") &&
+        winFallback.options.windowsVerbatimArguments === true &&
+        winFallback.options.windowsHide === true &&
+        winFallback.options.shell === false,
+      JSON.stringify(winFallback)
+    );
+
+    // resolveNpmInvocation: Windows fallback lowercase comspec + rejects cmd.exe metacharacter injection
+    const winLowerComspec = resolveNpmInvocation({
+      cmd: "npm.cmd",
+      args: ["exec", "--yes", "--package=stagefinch@0.66.1"],
+      execPath: "C:\\Volta\\bin\\node.exe",
+      platform: "win32",
+      env: { Path: "C:\\Windows\\System32", comspec: "C:\\Custom\\cmd.exe" },
+      existsSync: () => false,
+    });
+    check(
+      "resolveNpmInvocation(win32): 大小写不敏感读取 comspec",
+      winLowerComspec.cmd === "C:\\Custom\\cmd.exe",
+      JSON.stringify(winLowerComspec)
+    );
+
+    const badCmdPayloads = [
+      "foo\r\ncalc.exe",
+      '--agents=a"&calc',
+      "--agents=%COMSPEC%",
+      "--agents=a|whoami",
+      "--agents=a>out",
+      "--agents=a^b",
+      "--agents=!PATH!",
+    ];
+    let rejectedAll = true;
+    for (const payload of badCmdPayloads) {
+      let threw = false;
+      try {
+        resolveNpmInvocation({
+          cmd: "npm.cmd",
+          args: ["exec", payload],
+          execPath: "C:\\Volta\\bin\\node.exe",
+          platform: "win32",
+          env: {},
+          existsSync: () => false,
+        });
+      } catch {
+        threw = true;
+      }
+      if (!threw) rejectedAll = false;
+    }
+    check("resolveNpmInvocation(win32): cmd.exe 回落拒绝 CR/LF 与 \" & | < > ^ % ! 注入载荷", rejectedAll);
+
+    // 真实精简 PATH=/usr/bin:/bin 冒烟测试：证明 resolveNpmInvocation + withNodeDirInPath 可真实跑通 npm --version
+    const realNpmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+    const strippedEnv =
+      process.platform === "win32"
+        ? { Path: `${process.env.SystemRoot || "C:\\Windows"}\\System32`, SystemRoot: process.env.SystemRoot || "C:\\Windows", ComSpec: process.env.ComSpec }
+        : { PATH: "/usr/bin:/bin", HOME: os.homedir() };
+    const realInv = resolveNpmInvocation({ cmd: realNpmCmd, args: ["--version"], env: strippedEnv });
+    const smoke = spawnSync(realInv.cmd, realInv.args, {
+      cwd: os.tmpdir(),
+      env: realInv.env,
+      encoding: "utf8",
+      timeout: 15_000,
+      ...realInv.options,
+    });
+    check(
+      "真实精简 PATH 冒烟：resolveNpmInvocation 可直接拉起 npm --version 并退出 0",
+      smoke.status === 0 && /^\d+\.\d+\.\d+/.test(String(smoke.stdout || "").trim()),
+      `status=${smoke.status} stdout=${JSON.stringify(smoke.stdout)} stderr=${JSON.stringify(smoke.stderr)} err=${smoke.error?.message || ""}`
+    );
+  }
+
+  // 6. auto-update.mjs 加固：env 透传、dataDir 默认值、日志落盘、同步抛错不双写、超时强杀、locked snapshot 推进
+  console.log("\n\x1b[1m后台自动更新加固（日志 / 单次状态回调 / 超时 / locked 推进）\x1b[0m");
+  {
+    // (a) dataDir 默认取注入的 env，且 env 透传给 spawnUpdater
+    const envDir = mkTmp();
+    try {
+      let receivedEnv = null;
+      const customEnv = { STAGEFINCH_DATA_DIR: envDir, CUSTOM_MARK: "yes" };
+      const u = createAutoUpdater({
+        current: "0.65.1",
+        env: customEnv,
+        isGitCheckout: false,
+        readRuntimeVersion: () => "0.65.1",
+        spawnUpdater: (o) => {
+          receivedEnv = o.env;
+          return { pid: 55555 };
+        },
+      });
+      const r = u.maybeTrigger({ latest: "0.66.0" });
+      check(
+        "createAutoUpdater 默认 dataDir 遵循注入 env 且向 spawnUpdater 透传 env",
+        r.started === true &&
+          receivedEnv === customEnv &&
+          fs.existsSync(path.join(envDir, "auto-update.lock")) &&
+          fs.existsSync(path.join(envDir, "auto-update.json")),
+        JSON.stringify({ r, hasLock: fs.existsSync(path.join(envDir, "auto-update.lock")) })
+      );
+    } finally {
+      fs.rmSync(envDir, { recursive: true, force: true });
+    }
+
+    // (b) defaultSpawnUpdater 在精简 PATH 下真实跑 npm --version 并写非空日志；以及同步/异步失败写非空日志
+    const logDir = mkTmp();
+    try {
+      const awaitUnrefChild = (startFn, maxWaitMs = 15_000) =>
+        new Promise((resolve) => {
+          const keepAlive = setTimeout(() => resolve(-2), maxWaitMs);
+          const done = (v) => {
+            clearTimeout(keepAlive);
+            resolve(v);
+          };
+          const res = startFn(done);
+          if (!res) done(-1);
+        });
+
+      const okLog = path.join(logDir, "ok.log");
+      const strippedEnv =
+        process.platform === "win32"
+          ? { Path: `${process.env.SystemRoot || "C:\\Windows"}\\System32`, SystemRoot: process.env.SystemRoot || "C:\\Windows", ComSpec: process.env.ComSpec }
+          : { PATH: "/usr/bin:/bin", HOME: os.homedir() };
+      const okExit = await awaitUnrefChild((done) =>
+        defaultSpawnUpdater({
+          cmd: process.platform === "win32" ? "npm.cmd" : "npm",
+          args: ["--version"],
+          env: strippedEnv,
+          logPath: okLog,
+          version: "0.66.0",
+          timeoutMs: 15_000,
+          onExit: (code) => done(code),
+        })
+      );
+      const okLogText = fs.existsSync(okLog) ? fs.readFileSync(okLog, "utf8") : "";
+      check(
+        "defaultSpawnUpdater 在精简 PATH 下真实执行 npm --version 并写入带时间戳的 spawn-start 日志",
+        okExit === 0 && okLogText.includes("spawn-start") && /\d+\.\d+\.\d+/.test(okLogText),
+        `exit=${okExit} log=${okLogText.slice(0, 200)}`
+      );
+
+      // 验证 defaultSpawnUpdater 注入防递归与静默 npm 环境变量
+      const envCheckLog = path.join(logDir, "env-check.log");
+      const envCheckExit = await awaitUnrefChild((done) =>
+        defaultSpawnUpdater({
+          cmd: process.execPath,
+          args: [
+            "-e",
+            'console.log("ENV_JSON=" + JSON.stringify({ noAuto: process.env.STAGEFINCH_NO_AUTO_UPDATE, legacyNoAuto: process.env.AGENT_IN_CHROME_NO_AUTO_UPDATE, notif: process.env.npm_config_update_notifier, fund: process.env.npm_config_fund, audit: process.env.npm_config_audit }))',
+          ],
+          env: strippedEnv,
+          logPath: envCheckLog,
+          version: "0.66.0",
+          timeoutMs: 15_000,
+          onExit: (code) => done(code),
+        })
+      );
+      const envLogText = fs.existsSync(envCheckLog) ? fs.readFileSync(envCheckLog, "utf8") : "";
+      const envMatch = /ENV_JSON=(\{[^\n]+\})/.exec(envLogText);
+      const childEnvSnap = envMatch ? JSON.parse(envMatch[1]) : null;
+      check(
+        "defaultSpawnUpdater 注入防递归与静默 npm 环境变量",
+        envCheckExit === 0 &&
+          childEnvSnap?.noAuto === "1" &&
+          childEnvSnap?.legacyNoAuto === "1" &&
+          childEnvSnap?.notif === "false" &&
+          childEnvSnap?.fund === "false" &&
+          childEnvSnap?.audit === "false",
+        JSON.stringify({ envCheckExit, childEnvSnap })
+      );
+
+      // 异步 ENOENT：日志非空且包含 spawn-error
+      const errLog = path.join(logDir, "enoent.log");
+      const enoentExit = await awaitUnrefChild((done) =>
+        defaultSpawnUpdater({
+          cmd: "/nonexistent-stagefinch-binary-xyz",
+          args: ["--version"],
+          env: { PATH: "/usr/bin:/bin" },
+          logPath: errLog,
+          version: "0.66.0",
+          onExit: (code) => done(code),
+        })
+      );
+      const errLogText = fs.existsSync(errLog) ? fs.readFileSync(errLog, "utf8") : "";
+      check(
+        "defaultSpawnUpdater 异步 spawn 失败（ENOENT）日志绝非 0 字节且记录 spawn-error",
+        enoentExit === 127 && errLogText.length > 0 && errLogText.includes("spawn-start") && errLogText.includes("spawn-error"),
+        `exit=${enoentExit} log=${errLogText.slice(0, 200)}`
+      );
+
+      // 同步抛错：不调 onExit，只触发一次失败态 onStateChange（无双写）
+      const syncDir = mkTmp();
+      try {
+        const transitions = [];
+        const uSync = createAutoUpdater({
+          current: "0.65.1",
+          dataDir: syncDir,
+          isGitCheckout: false,
+          env: {},
+          readRuntimeVersion: () => "0.65.1",
+          onStateChange: (s) => transitions.push(`${s.status}:${s.reason}`),
+          spawnUpdater: (opts) =>
+            defaultSpawnUpdater({
+              ...opts,
+              // 传入含 NUL 字节的命令使 Node spawn 同步抛 TypeError/ERR_INVALID_ARG_VALUE
+              cmd: "bad\0cmd",
+            }),
+        });
+        const rSync = uSync.maybeTrigger({ latest: "0.66.0" });
+        const syncLogText = fs.existsSync(path.join(syncDir, "auto-update.log"))
+          ? fs.readFileSync(path.join(syncDir, "auto-update.log"), "utf8")
+          : "";
+        check(
+          "同步 spawn 抛错只落一次失败态（不双写、不重复 onStateChange）且日志记录 spawn-error",
+          rSync.started === false &&
+            transitions.length === 2 &&
+            transitions[0] === "updating:startup" &&
+            transitions[1] === "failed:spawn-failed" &&
+            syncLogText.includes("spawn-error") &&
+            !fs.existsSync(path.join(syncDir, "auto-update.lock")),
+          JSON.stringify({ rSync, transitions, syncLogText: syncLogText.slice(0, 200) })
+        );
+      } finally {
+        fs.rmSync(syncDir, { recursive: true, force: true });
+      }
+
+      // 超时强杀：childTimeoutMs 杀掉挂起子进程并落 exit-124
+      const timeoutDir = mkTmp();
+      try {
+        let settled = null;
+        const donePromise = new Promise((resolve) => {
+          const uTimeout = createAutoUpdater({
+            current: "0.65.1",
+            dataDir: timeoutDir,
+            isGitCheckout: false,
+            env: {},
+            childTimeoutMs: 120,
+            readRuntimeVersion: () => "0.65.1",
+            onStateChange: (s) => {
+              if (s.status === "failed") {
+                settled = s;
+                resolve(s);
+              }
+            },
+            spawnUpdater: (opts) =>
+              defaultSpawnUpdater({
+                ...opts,
+                cmd: process.execPath,
+                args: ["-e", "setTimeout(() => {}, 10000)"],
+              }),
+          });
+          uTimeout.maybeTrigger({ latest: "0.66.0" });
+        });
+        await Promise.race([donePromise, new Promise((r) => setTimeout(r, 3000))]);
+        const timeoutLogText = fs.existsSync(path.join(timeoutDir, "auto-update.log"))
+          ? fs.readFileSync(path.join(timeoutDir, "auto-update.log"), "utf8")
+          : "";
+        check(
+          "子进程挂起触发 childTimeoutMs 安全超时，强杀并落 failed:exit-124 且释放锁",
+          settled?.status === "failed" &&
+            settled?.reason === "exit-124" &&
+            timeoutLogText.includes("spawn-timeout") &&
+            !fs.existsSync(path.join(timeoutDir, "auto-update.lock")),
+          JSON.stringify({ settled, timeoutLogText: timeoutLogText.slice(0, 200) })
+        );
+      } finally {
+        fs.rmSync(timeoutDir, { recursive: true, force: true });
+      }
+
+      // locked peer 的 snapshot() 在磁盘落盘后自动推进到 updated(already-staged)
+      const lockedDir = mkTmp();
+      try {
+        let diskVer = "0.65.1";
+        const changes = [];
+        fs.writeFileSync(path.join(lockedDir, "auto-update.lock"), JSON.stringify({ pid: 99999, target: "0.66.0", at: Date.now() }));
+        const uLocked = createAutoUpdater({
+          current: "0.65.1",
+          dataDir: lockedDir,
+          isGitCheckout: false,
+          env: {},
+          isPidAlive: () => true,
+          readRuntimeVersion: () => diskVer,
+          onStateChange: (s) => changes.push(`${s.status}:${s.reason}:${s.updatedTo || ""}`),
+          spawnUpdater: () => {
+            throw new Error("should not spawn while locked");
+          },
+        });
+        const rLocked = uLocked.maybeTrigger({ latest: "0.66.0" });
+        // 磁盘未升级或读不出时仍保持 updating:locked
+        diskVer = null;
+        const sNull = uLocked.snapshot();
+        diskVer = "0.65.1";
+        const sOld = uLocked.snapshot();
+        // 另一进程升级完成后磁盘已到 0.66.0 → snapshot 推进为 updated
+        diskVer = "0.66.0";
+        const sDone = uLocked.snapshot();
+        const sDone2 = uLocked.snapshot();
+        check(
+          "locked 节点在磁盘升级完成后，snapshot() 自动推进到 updated(already-staged) 且只回调一次 onStateChange",
+          rLocked.reason === "locked" &&
+            sNull.status === "updating" &&
+            sOld.status === "updating" &&
+            sDone.status === "updated" &&
+            sDone.updatedTo === "0.66.0" &&
+            sDone.reason === "already-staged" &&
+            sDone2.status === "updated" &&
+            changes.filter((x) => x.startsWith("updated:")).length === 1,
+          JSON.stringify({ rLocked, sNull, sOld, sDone, changes })
+        );
+
+        // 竞态验证：readRuntimeVersion 在 acquireLock 失败与 setState(locked) 之间恰好升盘时，setState 不应触发双次 updated 回调
+        let reads = 0;
+        const raceChanges = [];
+        const uRace = createAutoUpdater({
+          current: "0.65.1",
+          dataDir: lockedDir,
+          isGitCheckout: false,
+          env: {},
+          isPidAlive: () => true,
+          readRuntimeVersion: () => (++reads === 1 ? "0.65.1" : "0.66.0"),
+          onStateChange: (s) => raceChanges.push(`${s.status}:${s.reason}`),
+          spawnUpdater: () => {
+            throw new Error("should not spawn while locked");
+          },
+        });
+        uRace.maybeTrigger({ latest: "0.66.0" });
+        const afterSnap = uRace.snapshot();
+        check(
+          "locked 竞态：setState 不重入 snapshot()，状态回调精确为 updating:locked → updated:already-staged（无双次 updated）",
+          raceChanges.length === 2 &&
+            raceChanges[0] === "updating:locked" &&
+            raceChanges[1] === "updated:already-staged" &&
+            afterSnap.status === "updated",
+          JSON.stringify({ raceChanges, afterSnap })
+        );
+      } finally {
+        fs.rmSync(lockedDir, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(logDir, { recursive: true, force: true });
+    }
+  }
+
+  // 7. 长会话 createUpdateNotice（打破死锁、冷启动恢复、跨版本重武装、并发与冷却去重）
+  console.log("\n\x1b[1m长会话 update-notice（onExtensionVersion 重查 / 重武装 / 去重与冷却）\x1b[0m");
+  {
+    const prevNew = process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
+    const prevOld = process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+    const prevCI = process.env.CI;
+    delete process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
+    delete process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+    delete process.env.CI;
+    try {
+      // (a) 启动时 npm 还是 0.65.1，随后扩展升级到 0.66.0 → 必须重查 npm（timeoutMs=5000）并触发 bypassThrottle + 武装 take()
+      {
+        let npmLatest = "0.65.1";
+        const fetchCalls = [];
+        const triggers = [];
+        const fakeAuto = {
+          maybeTrigger: (o) => {
+            triggers.push(o);
+            return { started: true, status: "updating" };
+          },
+          snapshot: () => ({ status: triggers.length ? "updating" : "idle", updatedTo: null }),
+        };
+        const n = createUpdateNotice({
+          current: "0.65.1",
+          fetcher: async (_url, opts) => {
+            fetchCalls.push(opts?.timeoutMs);
+            return npmLatest;
+          },
+          autoUpdater: fakeAuto,
+        });
+        n.start();
+        await new Promise((r) => setTimeout(r, 10));
+        check("场景(a) 启动查到同版本 0.65.1：不提示不触发", n.snapshot().latest === "0.65.1" && n.take() === null && triggers.length === 0);
+
+        npmLatest = "0.66.0";
+        n.onExtensionVersion("0.66.0");
+        await new Promise((r) => setTimeout(r, 10));
+        const line = n.take();
+        check(
+          "场景(a) 长会话扩展升到 0.66.0：重查 npm(5000ms)、触发 extension-ahead(bypassThrottle) 并武装 take()",
+          fetchCalls.length === 2 &&
+            fetchCalls[1] === 5000 &&
+            triggers.length === 1 &&
+            triggers[0].latest === "0.66.0" &&
+            triggers[0].trigger === "extension-ahead" &&
+            triggers[0].bypassThrottle === true &&
+            typeof line === "string" &&
+            line.includes("0.66.0"),
+          JSON.stringify({ fetchCalls, triggers, line })
+        );
+      }
+
+      // (b) 启动查询失败（返回 null），随后 onExtensionVersion("0.66.0") 恢复
+      {
+        let step = 0;
+        const triggers = [];
+        const fakeAuto = {
+          maybeTrigger: (o) => {
+            triggers.push(o);
+            return { started: true };
+          },
+          snapshot: () => ({ status: "idle", updatedTo: null }),
+        };
+        const n = createUpdateNotice({
+          current: "0.65.1",
+          fetcher: async () => {
+            step++;
+            return step === 1 ? null : "0.66.0";
+          },
+          autoUpdater: fakeAuto,
+        });
+        n.start();
+        await new Promise((r) => setTimeout(r, 10));
+        check("场景(b) 启动查询超时返回 null 时 latest 为 null", n.snapshot().latest === null && step === 1);
+        n.onExtensionVersion("0.66.0");
+        await new Promise((r) => setTimeout(r, 10));
+        const line = n.take();
+        check(
+          "场景(b) 扩展上报 0.66.0 后恢复重查并触发更新与提示",
+          step === 2 && triggers.length === 1 && triggers[0].latest === "0.66.0" && typeof line === "string" && line.includes("0.66.0"),
+          JSON.stringify({ step, triggers, line })
+        );
+      }
+
+      // (c) 跨版本跃迁：0.65.0 启动看到 0.65.1 并已被 take() 消费，随后扩展跳到 0.66.0 → 重查 0.66.0 并重新武装 take()
+      {
+        let npmLatest = "0.65.1";
+        let fetches = 0;
+        const triggers = [];
+        const fakeAuto = {
+          maybeTrigger: (o) => {
+            triggers.push(o);
+            return { started: true };
+          },
+          snapshot: () => ({ status: "idle", updatedTo: null }),
+        };
+        const n = createUpdateNotice({
+          current: "0.65.0",
+          fetcher: async () => {
+            fetches++;
+            return npmLatest;
+          },
+          autoUpdater: fakeAuto,
+        });
+        n.start();
+        await new Promise((r) => setTimeout(r, 10));
+        const firstNotice = n.take();
+        check("场景(c) 首次 take() 消费 0.65.1，二次 take() 为 null", firstNotice?.includes("0.65.1") && n.take() === null, String(firstNotice));
+
+        npmLatest = "0.66.0";
+        n.onExtensionVersion("0.66.0");
+        await new Promise((r) => setTimeout(r, 10));
+        const secondNotice = n.take();
+        check(
+          "场景(c) 扩展跳到 0.66.0 后重查 npm、触发 0.66.0 自动更新并重新武装 take()",
+          fetches === 2 &&
+            n.snapshot().latest === "0.66.0" &&
+            triggers.some((t) => t.latest === "0.66.0" && t.bypassThrottle === true) &&
+            typeof secondNotice === "string" &&
+            secondNotice.includes("0.66.0") &&
+            n.take() === null,
+          JSON.stringify({ fetches, snap: n.snapshot(), triggers, secondNotice })
+        );
+      }
+
+      // (d) 高频重复 hello（provisional + full 间隔 5ms）并发去重为 1 次查询，且受冷却保护；版本再升或冷却期满后允许重查
+      {
+        let clock = 1_700_000_000_000;
+        let fetches = 0;
+        let resolveFirst;
+        let nextResult = null;
+        const n = createUpdateNotice({
+          current: "0.65.1",
+          now: () => clock,
+          refetchCooldownMs: 60_000,
+          fetcher: () => {
+            fetches++;
+            if (fetches === 1) {
+              return new Promise((resolve) => {
+                resolveFirst = resolve;
+              });
+            }
+            return Promise.resolve(nextResult);
+          },
+        });
+        // 两条 hello 5ms 内连发（在飞并发）
+        n.onExtensionVersion("0.66.0");
+        clock += 5;
+        n.onExtensionVersion("0.66.0");
+        check("场景(d) 在飞并发 hello 去重为 1 次查询", fetches === 1, `fetches=${fetches}`);
+
+        // 第一次查完返回 null，冷却期内再收到同版本 hello 仍不重查
+        resolveFirst(null);
+        await new Promise((r) => setTimeout(r, 10));
+        clock += 5_000;
+        n.onExtensionVersion("0.66.0");
+        await new Promise((r) => setTimeout(r, 10));
+        check("场景(d) 冷却期内同版本重复 hello 不触发重查", fetches === 1, `fetches=${fetches}`);
+
+        // 冷却期满后同版本允许重查
+        clock += 60_000;
+        nextResult = null;
+        n.onExtensionVersion("0.66.0");
+        await new Promise((r) => setTimeout(r, 10));
+        check("场景(d) 冷却期满后允许重查", fetches === 2, `fetches=${fetches}`);
+
+        // 冷却期内但扩展升到更新版本 0.67.0 → 立刻穿透冷却重查
+        clock += 1_000;
+        nextResult = "0.67.0";
+        n.onExtensionVersion("0.67.0");
+        await new Promise((r) => setTimeout(r, 10));
+        check("场景(d) 扩展版本严格更高（0.67.0 > 0.66.0）立即穿透冷却重查", fetches === 3 && n.snapshot().latest === "0.67.0", `fetches=${fetches} latest=${n.snapshot().latest}`);
+      }
+
+      // (e) 启动查询在飞（inFlight=true）期间扩展上报 0.66.0：若启动查询返回 null 或旧版 0.65.1，结束后自动补发 5s 扩展重查，且持续返回 null 不死循环
+      {
+        // e1: 启动查询超时返回 null → 自动补发 5000ms 重查并拿到 0.66.0
+        let resolveStartup;
+        const callTimeouts = [];
+        const triggers = [];
+        const nNull = createUpdateNotice({
+          current: "0.65.1",
+          autoUpdater: {
+            maybeTrigger: (o) => {
+              triggers.push(o);
+              return { started: true };
+            },
+            snapshot: () => ({ status: "idle", updatedTo: null }),
+          },
+          fetcher: (_url, opts) => {
+            callTimeouts.push(opts?.timeoutMs);
+            if (callTimeouts.length === 1) {
+              return new Promise((resolve) => {
+                resolveStartup = resolve;
+              });
+            }
+            return Promise.resolve("0.66.0");
+          },
+        });
+        nNull.start();
+        nNull.onExtensionVersion("0.66.0");
+        resolveStartup(null);
+        await new Promise((r) => setTimeout(r, 15));
+        check(
+          "场景(e1) 启动查询在飞期间收到扩展 0.66.0，启动返回 null 后自动补发 5000ms 重查并触发更新",
+          callTimeouts.length === 2 &&
+            callTimeouts[1] === 5000 &&
+            nNull.snapshot().latest === "0.66.0" &&
+            triggers.some((t) => t.latest === "0.66.0" && t.bypassThrottle === true) &&
+            nNull.take()?.includes("0.66.0"),
+          JSON.stringify({ callTimeouts, snap: nNull.snapshot(), triggers })
+        );
+
+        // e2: 启动查询返回旧版 0.65.1 → 自动补发 5000ms 重查并拿到 0.66.0
+        let resolveStale;
+        let staleCalls = 0;
+        const nStale = createUpdateNotice({
+          current: "0.65.1",
+          fetcher: () => {
+            staleCalls++;
+            if (staleCalls === 1) {
+              return new Promise((resolve) => {
+                resolveStale = resolve;
+              });
+            }
+            return Promise.resolve("0.66.0");
+          },
+        });
+        nStale.start();
+        nStale.onExtensionVersion("0.66.0");
+        resolveStale("0.65.1");
+        await new Promise((r) => setTimeout(r, 15));
+        check(
+          "场景(e2) 启动查询在飞期间收到扩展 0.66.0，启动返回旧版 0.65.1 后自动补发重查并更新到 0.66.0",
+          staleCalls === 2 && nStale.snapshot().latest === "0.66.0" && nStale.take()?.includes("0.66.0"),
+          JSON.stringify({ staleCalls, snap: nStale.snapshot() })
+        );
+
+        // e3: 持续返回 null 时绝不无限循环（最多补发 1 次）
+        let resolveLoop;
+        let nullCalls = 0;
+        const nNoLoop = createUpdateNotice({
+          current: "0.65.1",
+          fetcher: () => {
+            nullCalls++;
+            if (nullCalls === 1) {
+              return new Promise((resolve) => {
+                resolveLoop = resolve;
+              });
+            }
+            return Promise.resolve(null);
+          },
+        });
+        nNoLoop.start();
+        nNoLoop.onExtensionVersion("0.66.0");
+        resolveLoop(null);
+        await new Promise((r) => setTimeout(r, 20));
+        check("场景(e3) 补发重查仍返回 null 时立即收手（总计 2 次，绝不死循环）", nullCalls === 2, `nullCalls=${nullCalls}`);
+
+        // e4: disabled() 生效时 onExtensionVersion 绝不发请求也不触发 autoUpdater
+        process.env.STAGEFINCH_NO_UPDATE_NOTIFIER = "1";
+        let disFetches = 0;
+        let disTriggers = 0;
+        const nDis = createUpdateNotice({
+          current: "0.65.1",
+          fetcher: async () => {
+            disFetches++;
+            return "0.66.0";
+          },
+          autoUpdater: {
+            maybeTrigger: () => {
+              disTriggers++;
+              return { started: false };
+            },
+            snapshot: () => ({ status: "disabled", updatedTo: null }),
+          },
+        });
+        nDis.onExtensionVersion("0.66.0");
+        await new Promise((r) => setTimeout(r, 10));
+        delete process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
+        check("场景(e4) NO_UPDATE_NOTIFIER=1 时 onExtensionVersion 零出站零触发", disFetches === 0 && disTriggers === 0, JSON.stringify({ disFetches, disTriggers }));
+      }
+    } finally {
       if (prevNew !== undefined) process.env.STAGEFINCH_NO_UPDATE_NOTIFIER = prevNew;
       if (prevOld !== undefined) process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prevOld;
       if (prevCI !== undefined) process.env.CI = prevCI;

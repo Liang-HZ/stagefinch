@@ -24,6 +24,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getToken, bridgeEndpoint, handshakeNonce, handshakeProof, timingSafeEqualStr } from "../mcp/token.mjs";
+import { createBridgeRuntime } from "../mcp/bridge-owner-peer.mjs";
 import * as cfgMod from "../mcp/config.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1822,6 +1823,112 @@ section("E2. 旧版扩展（hello 不带 profileId）向后兼容与混合共存
   hB.destroy();
   hLeg.destroy();
   S.kill();
+}
+
+// E4: Peer cluster-state 多配置版本扫描（即使 extHelloVersion 已由旧版 primary 置位，Profile 2 升到新版仍触发 onExtensionVersion）
+{
+  const box = makeBox("e4-peer-cluster-ver");
+  const prevSock = process.env.STAGEFINCH_SOCK;
+  const prevToken = process.env.STAGEFINCH_TOKEN;
+  const prevLaunch = process.env.STAGEFINCH_LAUNCH;
+  delete process.env.STAGEFINCH_LAUNCH;
+  process.env.STAGEFINCH_SOCK = box.sock;
+  process.env.STAGEFINCH_TOKEN = box.token;
+
+  const seenVersions = [];
+  let peerConn = null;
+  const mockOwner = net.createServer((conn) => {
+    peerConn = conn;
+    LIVE_SOCKS.add(conn);
+    const snonce = handshakeNonce();
+    conn.write(JSON.stringify({ type: "challenge", nonce: snonce }) + "\n");
+    let buf = "";
+    conn.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      for (;;) {
+        const idx = buf.indexOf("\n");
+        if (idx < 0) break;
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.type === "hello" && msg.role === "peer") {
+          conn.write(
+            JSON.stringify({
+              type: "welcome",
+              proof: handshakeProof(box.token, "server", snonce, msg.nonce || ""),
+            }) + "\n"
+          );
+          // 先下发旧版 hello 把 peer 的 extHelloVersion 置成 "0.65.1"
+          conn.write(JSON.stringify({ type: "hello", role: "extension", version: "0.65.1", bootedAt: 1000 }) + "\n");
+          // 再下发 cluster-state：default/primary 是 0.65.1，但 Profile 2 已自动升级到 0.66.0
+          conn.write(
+            JSON.stringify({
+              type: "cluster-state",
+              profiles: [
+                { profileId: "p_primary", isDefault: true, version: "0.65.1", bootedAt: 1000 },
+                { profileId: "p_upgraded", isDefault: false, version: "0.66.0", bootedAt: 2000 },
+              ],
+            }) + "\n"
+          );
+          // 额外验证含非法版本字符串及 1–2 段非标准版本（"2"、"1.0"）时不会遮蔽合法 3 段 semver 新版
+          conn.write(
+            JSON.stringify({
+              type: "cluster-state",
+              profiles: [
+                { profileId: "p_bad", isDefault: true, version: "not-a-version" },
+                { profileId: "p_short", isDefault: false, version: "2" },
+                { profileId: "p_two", isDefault: false, version: "1.0" },
+                { profileId: "p_higher", isDefault: false, version: "0.66.2", bootedAt: 3000 },
+              ],
+            }) + "\n"
+          );
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => mockOwner.listen(ep(box.sock), resolve));
+  try {
+    const peer = createBridgeRuntime({
+      version: "0.65.1",
+      processStartedAt: Date.now(),
+      devMode: false,
+      maxForwardTtlMs: 30_000,
+      logErr: () => {},
+      cancelledError: () => new Error("cancelled"),
+      onExtensionVersion: (v) => seenVersions.push(v),
+      getConfig: () => ({}),
+      envIdentity: null,
+    });
+    peer.startBridge();
+    await until(() => seenVersions.includes("0.66.0") && seenVersions.includes("0.66.2"), 4000);
+    check(
+      "E4: Peer 已有 extHelloVersion=0.65.1 时，cluster-state 中 Profile 2 的 0.66.0 与 0.66.2 均触发 onExtensionVersion（且 1–2 段版本不遮蔽合法 3 段 semver）",
+      seenVersions.includes("0.65.1") &&
+        seenVersions.includes("0.66.0") &&
+        seenVersions.includes("0.66.2") &&
+        !seenVersions.includes("2") &&
+        !seenVersions.includes("1.0"),
+      JSON.stringify(seenVersions)
+    );
+  } finally {
+    try {
+      peerConn?.destroy();
+    } catch {}
+    await new Promise((resolve) => mockOwner.close(resolve));
+    if (prevSock === undefined) delete process.env.STAGEFINCH_SOCK;
+    else process.env.STAGEFINCH_SOCK = prevSock;
+    if (prevToken === undefined) delete process.env.STAGEFINCH_TOKEN;
+    else process.env.STAGEFINCH_TOKEN = prevToken;
+    if (prevLaunch === undefined) delete process.env.STAGEFINCH_LAUNCH;
+    else process.env.STAGEFINCH_LAUNCH = prevLaunch;
+  }
 }
 
 console.log(`\n${failed === 0 ? "\x1b[32m" : "\x1b[31m"}${passed} 通过, ${failed} 失败\x1b[0m`);

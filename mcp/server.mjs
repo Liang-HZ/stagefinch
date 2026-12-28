@@ -29,7 +29,7 @@ import { readEnvIdentity, workspaceFromRoots, toStatusIdentity } from "./agent-i
 import { isZh } from "./i18n.mjs";
 
 const NAME = "stagefinch";
-const VERSION = "0.66.0";
+const VERSION = "0.66.1";
 /** 本进程起来的时刻。CDP 模式下工具层就在本进程里，它也是「工具层代码的加载时刻」 */
 const PROCESS_STARTED_AT = Date.now();
 
@@ -1174,6 +1174,7 @@ async function handle(msg) {
   // **不会**再退回 `initialize`（stdio backward-compatibility 的三分支）。
   // 只上这一条、不上其余的，等于亲手把今天唯一能用的那条路掐了。
   if (method === "server/discover") {
+    updateNotice.start();
     reply(id, {
       resultType: "complete",
       supportedVersions: ALL_PROTOCOLS,
@@ -1265,6 +1266,7 @@ async function handle(msg) {
       replyEra(id, { tools: listedTools() }, modern, { ttlMs: TOOLS_TTL_MS, cacheScope: "private" });
       return;
     case "tools/call": {
+      updateNotice.start();
       const spec = BY_NAME.get(params?.name);
       if (!spec) {
         replyError(id, -32602, isZh() ? `未知工具: ${params?.name}` : `Unknown tool: ${params?.name}`);

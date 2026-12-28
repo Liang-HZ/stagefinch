@@ -17,13 +17,14 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { cleanVersion, isNewer } from "./update-notice.mjs";
-import { defaultDataDir, execArgs, readInstalledRuntimeVersion } from "./update-cli.mjs";
+import { defaultDataDir, execArgs, readInstalledRuntimeVersion, resolveNpmInvocation } from "./update-cli.mjs";
 import { readEnv } from "./env.mjs";
 
 const NPM = process.platform === "win32" ? "npm.cmd" : "npm";
 const DEFAULT_THROTTLE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_FAIL_BACKOFF_MS = 15 * 60 * 1000;
 const DEFAULT_LOCK_STALE_MS = 15 * 60 * 1000;
+const DEFAULT_CHILD_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 
 function envTruthy(v) {
@@ -99,25 +100,74 @@ function openLogFd(logPath) {
   }
 }
 
-function defaultSpawnUpdater({ cmd, args, logPath, onExit }) {
+function appendLogLine(logPath, line) {
+  if (!logPath) return;
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${line}\n`, { mode: 0o600 });
+  } catch {}
+}
+
+export function defaultSpawnUpdater({
+  cmd,
+  args,
+  env = process.env,
+  logPath,
+  version = null,
+  timeoutMs = DEFAULT_CHILD_TIMEOUT_MS,
+  onExit,
+}) {
+  let inv;
+  try {
+    inv = resolveNpmInvocation({ cmd, args, env });
+  } catch (e) {
+    appendLogLine(logPath, `spawn-error: ${e?.code ? `${e.code} ` : ""}${e?.message || e}`);
+    return null;
+  }
+
+  const childEnv = {
+    ...inv.env,
+    STAGEFINCH_NO_AUTO_UPDATE: "1",
+    AGENT_IN_CHROME_NO_AUTO_UPDATE: "1",
+    npm_config_update_notifier: "false",
+    npm_config_fund: "false",
+    npm_config_audit: "false",
+  };
+
   const fd = openLogFd(logPath);
+  const startLine = `[${new Date().toISOString()}] spawn-start version=${version || "unknown"} cmd=${inv.cmd} args=${JSON.stringify(inv.args)}\n`;
+  if (fd !== null) {
+    try {
+      fs.writeSync(fd, startLine);
+    } catch {}
+  } else {
+    appendLogLine(logPath, `spawn-start version=${version || "unknown"} cmd=${inv.cmd} args=${JSON.stringify(inv.args)}`);
+  }
+
   const stdio = fd !== null ? ["ignore", fd, fd] : "ignore";
   let child;
   try {
-    child = spawn(cmd, args, {
+    child = spawn(inv.cmd, inv.args, {
       cwd: os.tmpdir(),
       stdio,
       detached: true,
       windowsHide: true,
-      env: { ...process.env, STAGEFINCH_NO_AUTO_UPDATE: "1", AGENT_IN_CHROME_NO_AUTO_UPDATE: "1" },
+      ...inv.options,
+      env: childEnv,
     });
   } catch (e) {
+    const errLine = `[${new Date().toISOString()}] spawn-error: ${e?.code ? `${e.code} ` : ""}${e?.message || e}\n`;
     if (fd !== null) {
+      try {
+        fs.writeSync(fd, errLine);
+      } catch {}
       try {
         fs.closeSync(fd);
       } catch {}
+    } else {
+      appendLogLine(logPath, `spawn-error: ${e?.code ? `${e.code} ` : ""}${e?.message || e}`);
     }
-    onExit?.(127, e);
+    // 同步抛错时返回 null 而不调 onExit，由 maybeTrigger 统一落失败态，避免双写与双次回调
     return null;
   }
   if (fd !== null) {
@@ -126,12 +176,39 @@ function defaultSpawnUpdater({ cmd, args, logPath, onExit }) {
     } catch {}
   }
   let finished = false;
+  let timer = null;
   const finish = (code, err) => {
     if (finished) return;
     finished = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
     onExit?.(code ?? 1, err);
   };
-  child.on("error", (e) => finish(127, e));
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      if (finished) return;
+      appendLogLine(logPath, `spawn-timeout after ${timeoutMs}ms pid=${child.pid || "unknown"}`);
+      try {
+        if (process.platform !== "win32" && child.pid) {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {
+            child.kill("SIGKILL");
+          }
+        } else {
+          child.kill("SIGKILL");
+        }
+      } catch {}
+      finish(124, new Error(`auto-update timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+  }
+  child.on("error", (e) => {
+    appendLogLine(logPath, `spawn-error: ${e?.code ? `${e.code} ` : ""}${e?.message || e}`);
+    finish(127, e);
+  });
   child.on("close", (code) => finish(code ?? 1));
   child.unref?.();
   return { pid: child.pid || null };
@@ -156,16 +233,17 @@ function defaultSpawnUpdater({ cmd, args, logPath, onExit }) {
  */
 export function createAutoUpdater({
   current,
-  dataDir = defaultDataDir(),
-  isGitCheckout = isRunningFromGitCheckout(),
   env = process.env,
+  dataDir = defaultDataDir(env),
+  isGitCheckout = isRunningFromGitCheckout(),
   now = () => Date.now(),
   isPidAlive = defaultIsPidAlive,
-  readRuntimeVersion = () => readInstalledRuntimeVersion({ dataDir }),
+  readRuntimeVersion = () => readInstalledRuntimeVersion({ dataDir, env }),
   spawnUpdater = defaultSpawnUpdater,
   throttleMs = DEFAULT_THROTTLE_MS,
   failBackoffMs = DEFAULT_FAIL_BACKOFF_MS,
   lockStaleMs = DEFAULT_LOCK_STALE_MS,
+  childTimeoutMs = DEFAULT_CHILD_TIMEOUT_MS,
   onStateChange = null,
 } = {}) {
   const lockPath = path.join(dataDir, "auto-update.lock");
@@ -179,11 +257,22 @@ export function createAutoUpdater({
     reason: autoUpdateDisabled(env) ? "env-disabled" : null,
   };
 
-  const snapshot = () => ({ ...state });
+  const snapshot = () => {
+    if (state.status === "updating" && state.reason === "locked" && state.targetVersion) {
+      const onDisk = cleanVersion(readRuntimeVersion());
+      if (onDisk && !isNewer(state.targetVersion, onDisk)) {
+        Object.assign(state, { status: "updated", updatedTo: onDisk, reason: "already-staged" });
+        try {
+          onStateChange?.({ ...state });
+        } catch {}
+      }
+    }
+    return { ...state };
+  };
   const setState = (patch) => {
     Object.assign(state, patch);
     try {
-      onStateChange?.(snapshot());
+      onStateChange?.({ ...state });
     } catch {}
   };
 
@@ -287,8 +376,10 @@ export function createAutoUpdater({
     const spawned = spawnUpdater({
       cmd: NPM,
       args,
+      env,
       logPath,
       version: safe,
+      timeoutMs: childTimeoutMs,
       onExit: (code) => {
         releaseLock(childPid);
         const landed = cleanVersion(readRuntimeVersion());

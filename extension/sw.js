@@ -21,7 +21,7 @@ import { actTools } from "./sw/tools-act.js";
 import { debugTools } from "./sw/tools-debug.js";
 import { handleDebuggerEvent } from "./sw/network-and-redact.js";
 
-const VERSION = "0.66.0";
+const VERSION = "0.66.1";
 S.version = VERSION;
 if (!S.runtimeId) S.runtimeId = genRuntimeId();
 

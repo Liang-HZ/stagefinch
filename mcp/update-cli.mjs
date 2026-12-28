@@ -101,6 +101,99 @@ export function resolveCurrentVersion({ pkgVersion, dataDir, env = process.env, 
 // Windows 上 npm 是 npm.cmd，spawn 不走 shell 时认的是这个名字
 const NPM = process.platform === "win32" ? "npm.cmd" : "npm";
 
+/**
+ * 把 node 所在目录前置到子进程 PATH（不重复追加、不制造尾随冒号、Windows 保留已有 Path 键大小写）。
+ */
+export function withNodeDirInPath(baseEnv = process.env, { execPath = process.execPath, platform = process.platform } = {}) {
+  const out = { ...(baseEnv || {}) };
+  const isWin = platform === "win32";
+  const p = isWin ? path.win32 : path.posix;
+  const sep = isWin ? ";" : ":";
+  const key = isWin ? Object.keys(out).find((k) => k.toLowerCase() === "path") || "PATH" : "PATH";
+  const nodeDir = execPath ? p.dirname(String(execPath)) : "";
+  if (!nodeDir || nodeDir === ".") return out;
+
+  const raw = out[key] == null ? "" : String(out[key]);
+  const parts = raw ? raw.split(sep).filter(Boolean) : [];
+  const same = (a, b) => (isWin ? a.toLowerCase() === b.toLowerCase() : a === b);
+  if (parts.length > 0 && same(parts[0], nodeDir)) {
+    out[key] = parts.join(sep);
+  } else {
+    out[key] = [nodeDir, ...parts.filter((seg) => !same(seg, nodeDir))].join(sep);
+  }
+  return out;
+}
+
+/**
+ * 解析 npm 的安全可执行调用方案：
+ *   - 注入 node 目录进 childEnv.PATH，修复 GUI 精简 PATH 下的 ENOENT 与 `#!/usr/bin/env node` 失败；
+ *   - Windows 优先直接 `node.exe <nodeDir>/node_modules/npm/bin/npm-cli.js`（零 cmd.exe、规避 CVE-2024-27980 EINVAL），
+ *     回落到 `cmd.exe /d /s /c` + `windowsVerbatimArguments: true` 并拒绝含换行的参数；
+ *   - POSIX 优先同目录 `npm`，回落 `../lib/node_modules/npm/bin/npm-cli.js`，最后回落裸 `"npm"`。
+ */
+export function resolveNpmInvocation({
+  cmd,
+  args = [],
+  execPath = process.execPath,
+  platform = process.platform,
+  env = process.env,
+  existsSync = fs.existsSync,
+} = {}) {
+  const isWin = platform === "win32";
+  const p = isWin ? path.win32 : path.posix;
+  const childEnv = withNodeDirInPath(env, { execPath, platform });
+  const nodeDir = execPath ? p.dirname(String(execPath)) : "";
+
+  if (cmd !== "npm" && cmd !== "npm.cmd") {
+    return { cmd, args: [...args], env: childEnv, options: {} };
+  }
+
+  if (isWin) {
+    const npmCli = p.join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js");
+    if (nodeDir && existsSync(npmCli)) {
+      return {
+        cmd: execPath,
+        args: [npmCli, ...args],
+        env: childEnv,
+        options: { shell: false },
+      };
+    }
+    if (args.some((a) => /[\r\n"&|<>^%!]/.test(String(a)))) {
+      throw new Error("Refusing to invoke cmd.exe with unsafe metacharacters in arguments");
+    }
+    const siblingCmd = nodeDir ? p.join(nodeDir, "npm.cmd") : "";
+    const npmBin = siblingCmd && existsSync(siblingCmd) ? siblingCmd : "npm.cmd";
+    if (/[\r\n"%]/.test(npmBin)) {
+      throw new Error("Refusing to invoke cmd.exe with unsafe characters in command path");
+    }
+    const findEnvInsensitive = (obj, lowerName) => {
+      const k = Object.keys(obj).find((key) => key.toLowerCase() === lowerName);
+      return k ? obj[k] : undefined;
+    };
+    const comspec =
+      findEnvInsensitive(childEnv, "comspec") ||
+      p.join(findEnvInsensitive(childEnv, "systemroot") || "C:\\Windows", "System32", "cmd.exe");
+    const quoteCmd = (s) => `"${String(s)}"`;
+    const line = `"${[npmBin, ...args].map(quoteCmd).join(" ")}"`;
+    return {
+      cmd: comspec,
+      args: ["/d", "/s", "/c", line],
+      env: childEnv,
+      options: { windowsVerbatimArguments: true, windowsHide: true, shell: false },
+    };
+  }
+
+  const sibling = nodeDir ? p.join(nodeDir, "npm") : "";
+  if (sibling && existsSync(sibling)) {
+    return { cmd: sibling, args: [...args], env: childEnv, options: {} };
+  }
+  const npmCli = nodeDir ? p.join(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js") : "";
+  if (npmCli && existsSync(npmCli)) {
+    return { cmd: execPath, args: [npmCli, ...args], env: childEnv, options: {} };
+  }
+  return { cmd: "npm", args: [...args], env: childEnv, options: {} };
+}
+
 /*
  * check / update 查 registry 的超时。比后台提示那条路宽得多：这两条路上**是人在终端里
  * 等结果**，等 2s 拿一句「未能联网」比等 8s 拿到答案糟得多；而后台那条路的硬约束是
@@ -154,13 +247,16 @@ async function fetchWithRetry(fetcher) {
  * agent-in-chrome 的 git 检出里跑 update 会解析到**本地那一份**，于是「升级」变成
  * 「又跑了一遍手头这版的安装器」，还不报错。放到临时目录就只剩 --package 那一条路。
  */
-async function defaultExec({ cmd, args, capture = false }) {
+async function defaultExec({ cmd, args, capture = false, env = process.env }) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(cmd, args, {
+      const inv = resolveNpmInvocation({ cmd, args, env });
+      child = spawn(inv.cmd, inv.args, {
         cwd: os.tmpdir(),
         stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit",
+        ...inv.options,
+        env: inv.env,
       });
     } catch (e) {
       resolve({ code: 127, stdout: "", stderr: String(e?.message || e) });

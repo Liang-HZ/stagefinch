@@ -3052,9 +3052,16 @@ function createBridgeRuntime({
           const primary = msg.profiles.find((p) => p.isDefault) || msg.profiles[0];
           if (primary?.version && !extHelloVersion) {
             extHelloVersion = primary.version;
-            onExtensionVersion?.(primary.version);
           }
           if (typeof primary?.bootedAt === "number" && !extBootedAt) extBootedAt = primary.bootedAt;
+          let highest = null;
+          for (const p of msg.profiles) {
+            if (typeof p?.version !== "string") continue;
+            const v = p.version.trim();
+            if (!/^\d+\.\d+\.\d+(?:[-+].*)?$/.test(v)) continue;
+            if (!highest || isNewerVersion(v, highest)) highest = v;
+          }
+          if (highest) onExtensionVersion?.(highest);
         }
         return;
       }

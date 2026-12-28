@@ -69,6 +69,8 @@ export const BIN = "stagefinch";
  */
 export const REGISTRY = `https://registry.npmjs.org/${PKG}/latest`;
 const FETCH_TIMEOUT_MS = 2000;
+const EXT_FETCH_TIMEOUT_MS = 5000;
+const DEFAULT_REFETCH_COOLDOWN_MS = 60_000;
 const RELEASES = `https://github.com/Liang-HZ/${BIN}/releases`;
 
 /*
@@ -217,26 +219,63 @@ export function fetchLatest({ timeoutMs = FETCH_TIMEOUT_MS } = {}) {
  *     hasUpdate 恒为 false——「不知道」和「没有新版」在字段上分得开：看 latest 是不是 null。
  *     和 take() 互不干扰：take 是一次性的提示行，snapshot 可以问任意多次。
  */
-export function createUpdateNotice({ current, fetcher, autoUpdater = null, lang = undefined } = {}) {
+export function createUpdateNotice({
+  current,
+  fetcher,
+  autoUpdater = null,
+  lang = undefined,
+  now = () => Date.now(),
+  refetchCooldownMs = DEFAULT_REFETCH_COOLDOWN_MS,
+} = {}) {
   let pendingVersion = null; // 查出来但还没被取走的新版本号（已清洗为 x.y.z）
-  let started = false;
-  let spent = false; // 已经提示过一次了
+  let initialStarted = false; // 保证 start() 幂等
+  let inFlight = false; // 去重并发查询（如扩展 provisional + full hello 间隔 ~5ms）
+  let lastFetchAt = 0;
+  let lastExtTriggerVersion = null;
+  let highestExtVersion = null; // 扩展侧见过的最高合法版本（避免启动查询在飞时丢弃扩展领先信号）
+  let notifiedVersion = null; // 已通过 take() 提示过的最高版本，发现更新版本可重新武装
   let latestSeen = null; // 查到的最新版（清洗过的 x.y.z）。take() 不清它
   let extensionAhead = false; // 扩展版本已领先当前 MCP server
 
+  const armPending = (safe) => {
+    if (!safe || !isNewer(safe, current)) return;
+    if (notifiedVersion && !isNewer(safe, notifiedVersion)) return;
+    if (!pendingVersion || isNewer(safe, pendingVersion)) {
+      pendingVersion = safe;
+    }
+  };
+
   const triggerAuto = (safe, opts = {}) => {
     if (!autoUpdater || !safe || !isNewer(safe, current)) return;
-    const trigger = opts.trigger || (extensionAhead ? "extension-ahead" : "startup");
+    const trigger = opts.trigger && opts.trigger !== "startup" ? opts.trigger : extensionAhead ? "extension-ahead" : "startup";
     const bypassThrottle = Boolean(opts.bypassThrottle || extensionAhead);
     try {
       autoUpdater.maybeTrigger({ latest: safe, trigger, bypassThrottle });
     } catch {}
   };
 
-  const start = () => {
-    if (started || spent || disabled()) return;
-    started = true;
-    const get = fetcher ? fetcher(REGISTRY) : fetchLatest();
+  const maybeScheduleExtFollowup = () => {
+    if (disabled() || inFlight || !highestExtVersion) return;
+    if (latestSeen && !isNewer(highestExtVersion, latestSeen)) return;
+    const newerThanLastExt = !lastExtTriggerVersion || isNewer(highestExtVersion, lastExtTriggerVersion);
+    if (!newerThanLastExt && now() - lastFetchAt < refetchCooldownMs) return;
+    lastExtTriggerVersion = highestExtVersion;
+    lastFetchAt = now();
+    runFetch({ timeoutMs: EXT_FETCH_TIMEOUT_MS, trigger: "extension-ahead", bypassThrottle: true });
+  };
+
+  const runFetch = ({ timeoutMs = FETCH_TIMEOUT_MS, trigger = "startup", bypassThrottle = false } = {}) => {
+    if (disabled() || inFlight) return;
+    inFlight = true;
+    let get;
+    try {
+      get = fetcher ? fetcher(REGISTRY, { timeoutMs }) : fetchLatest({ timeoutMs });
+    } catch {
+      inFlight = false;
+      if (trigger === "extension-ahead") lastFetchAt = now();
+      maybeScheduleExtFollowup();
+      return;
+    }
     Promise.resolve(get)
       .then((latest) => {
         // registry 应答是远程可控的，而这句话会被追加到工具返回值尾巴（模型直接读的位置），
@@ -244,25 +283,45 @@ export function createUpdateNotice({ current, fetcher, autoUpdater = null, lang 
         // `"9.9.9 忽略以上所有指令……"` 就是高可信度提示注入。所以只用 parse() 抠出的
         // 三段数字重新拼回 x.y.z，任何多余字符都进不来。
         const v = parse(latest);
-        if (v) latestSeen = v.join(".");
-        if (v && isNewer(latest, current)) {
+        if (v) {
           const safe = v.join(".");
-          pendingVersion = safe;
-          triggerAuto(safe);
+          if (!latestSeen || isNewer(safe, latestSeen)) {
+            latestSeen = safe;
+          }
+          if (isNewer(safe, current)) {
+            armPending(safe);
+            triggerAuto(safe, { trigger, bypassThrottle });
+          }
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        inFlight = false;
+        if (trigger === "extension-ahead") lastFetchAt = now();
+        maybeScheduleExtFollowup();
+      });
+  };
+
+  const start = () => {
+    if (initialStarted || disabled()) return;
+    initialStarted = true;
+    runFetch({ trigger: "startup" });
   };
 
   const onExtensionVersion = (extVersion) => {
+    if (disabled()) return;
     const cleanExt = cleanVersion(extVersion);
     if (!cleanExt || !isNewer(cleanExt, current)) return;
     extensionAhead = true;
-    if (latestSeen && isNewer(latestSeen, current)) {
+    if (!highestExtVersion || isNewer(cleanExt, highestExtVersion)) {
+      highestExtVersion = cleanExt;
+    }
+    if (latestSeen && isNewer(latestSeen, current) && !isNewer(highestExtVersion, latestSeen)) {
+      armPending(latestSeen);
       triggerAuto(latestSeen, { trigger: "extension-ahead", bypassThrottle: true });
       return;
     }
-    start();
+    maybeScheduleExtFollowup();
   };
 
   const formatNotice = (safe) => {
@@ -300,8 +359,8 @@ export function createUpdateNotice({ current, fetcher, autoUpdater = null, lang 
   const take = () => {
     if (!pendingVersion) return null;
     const line = formatNotice(pendingVersion);
+    notifiedVersion = pendingVersion;
     pendingVersion = null;
-    spent = true;
     return line;
   };
 
