@@ -116,7 +116,9 @@ async function readPageCore(
     const off = offsets.get(f.frameId);
     const tag = isTop ? null : `f${f.frameId}`;
     if (hiddenFrame(f)) {
-      frameInfo.push({ frame: tag, url: f.url, skipped: "iframe 本身不可见", elements: 0 });
+      if (maxEl > 0 && !compact) {
+        frameInfo.push({ frame: tag, url: compactHiddenFrameUrl(f.url), skipped: "iframe 本身不可见", elements: 0 });
+      }
       continue;
     }
     let n = 0;
@@ -171,48 +173,29 @@ async function readPageCore(
   const topLeft = Math.max(0, topTotal - effOff - topText.length);
   const textTruncated = maxTx ? topLeft > 0 || txDropped.length > 0 : false;
   const textTotal = topTotal;
-  const textHint = !maxTx
-    ? topTotal
-      ? `这次没要正文（maxText:0）。顶层正文共 ${topTotal} 字符，要读就把 maxText 调回去。`
-      : ""
-    : textTruncated
+  const textHint =
+    maxTx && textTruncated
       ? (topLeft > 0
-          ? `顶层正文共 ${topTotal} 字符，这次给了从 ${effOff} 起的 ${topText.length} 个，还剩 ${topLeft} 个：` +
-            `续读把 textOffset 设成 ${effOff + topText.length}（textOffset 只作用于顶层帧）。`
-          : `顶层正文已经给全了（${topTotal} 字符）。`) +
+          ? `顶层正文 ${effOff}..${effOff + topText.length}/${topTotal}（剩 ${topLeft}）：续读把 textOffset 设成 ${effOff + topText.length}。`
+          : `顶层正文已给全（${topTotal} 字符）。`) +
         (txDropped.length
-          ? `iframe ${txDropped.join("、")} 的正文这次一个字都没给（额度不够）——它不随 textOffset 续读，` +
-            `要读就调大 maxText，或用 container 只读那棵子树，或 browser_new_tab 直接打开该帧的地址。`
-          : "") +
-        `只要元素表不要正文就传 maxText:0；只要正文不要元素表就传 maxElements:0。`
+          ? `iframe ${txDropped.join("、")} 正文因额度省略（不随 textOffset 续读），读帧内请调大 maxText、用 container 或 browser_new_tab 打开。`
+          : "")
       : "";
 
   const elementsTruncated = maxEl
     ? truncated || ordered.some((f) => !hiddenFrame(f) && f.elementsTruncated)
     : false;
   let truncatedHint;
-  if (!maxEl) {
-    truncatedHint = elementsTotal
-      ? `这次没要元素表（maxElements:0），只给正文。本页${scanIncomplete ? "至少" : "共"} ${elementsTotal} 个可交互元素，` +
-        `它们这次都没有 ref，也就点不了；要操作先照常读一趟（或用 browser_refresh_refs）。`
-      : undefined;
-  } else if (elementsTruncated) {
-    const scope = containerSel ? `子树 ${containerSel} 里` : "本页";
+  if (maxEl && elementsTruncated) {
+    const scope = containerSel ? `子树 ${containerSel}` : "本页";
     truncatedHint =
       elementsTotal > elements.length
-        ? `${scope}的可交互元素${scanIncomplete ? "至少" : "共"} ${elementsTotal} 个，超过了上限 ${maxEl}，` +
-          `这里只给出按文档顺序排在最前面的 ${elements.length} 个——后面那些没有 ref，也就点不了。` +
-          `要够到它们，两条路：调大 maxElements（例如 maxElements:${elementsTotal}），` +
-          (containerSel
-            ? "或者把 container 换成更小的一棵子树。"
-            : "或者用 container 只读你要操作的那棵子树（CSS 选择器，例如 '[role=dialog]'、'#filter-panel'）。" +
-              "浮层/对话框打开着的时候优先用 container：底下那一整页元素还挂在 DOM 里没卸载，名额都被它们占着。")
-        : "页面节点太多，遍历提前停了，元素表不完整（这次不是被 maxElements 截的）。" +
-          "用 container 只读你要操作的那棵子树（CSS 选择器，例如 '[role=dialog]'），比整页扫靠谱得多。";
+        ? `${scope}${scanIncomplete ? "至少" : "共"} ${elementsTotal} 个可交互元素，仅返回前 ${elements.length} 个（上限 ${maxEl}）：` +
+          `可调大 maxElements 或用 container 缩小范围。`
+        : `${scope}节点过多提前停止扫描，元素表不完整：请用 container 指定更小子树。`;
     if (activeDialog && activeDialog.container && !containerSel) {
-      truncatedHint +=
-        `这一页现在正开着一个浮层（${activeDialog.title || activeDialog.role || "见 activeDialog"}），` +
-        `多半就是你要操作的那个：container:${JSON.stringify(activeDialog.container)}。`;
+      truncatedHint += `当前浮层可用 container:${JSON.stringify(activeDialog.container)}。`;
     }
   }
 
@@ -306,9 +289,35 @@ function readUtf8Bytes(str) {
   return n;
 }
 
-function sliceSurrogateSafeMin(str, targetChars, minChars = 0) {
+function capUrl(str, maxChars) {
   const s = String(str ?? "");
-  if (targetChars >= s.length) return s;
+  return s.length > maxChars ? sliceSurrogateSafeMin(s, maxChars, 0) + "…" : s;
+}
+
+function compactHiddenFrameUrl(rawUrl) {
+  const raw = String(rawUrl ?? "").trim();
+  if (!raw) return "";
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("data:")) {
+    const comma = raw.indexOf(",");
+    if (comma >= 0) return sliceSurrogateSafeMin(raw, Math.min(comma, 64), 0) + ",…";
+    return capUrl(raw, 64);
+  }
+  if (lower.startsWith("javascript:")) return "javascript:";
+  try {
+    const u = new URL(raw);
+    if (
+      (u.protocol === "http:" || u.protocol === "https:" || u.protocol === "chrome-extension:") &&
+      u.origin &&
+      u.origin !== "null"
+    ) {
+      return capUrl(u.origin + u.pathname, 200);
+    }
+  } catch {}
+  return capUrl(raw.split(/[?#]/, 1)[0], 200);
+}
+
+function surrogateSafeEnd(s, targetChars, minChars = 0) {
   let end = Math.max(minChars, Math.min(s.length, Math.floor(targetChars)));
   if (end > 0 && end < s.length) {
     const code = s.charCodeAt(end - 1);
@@ -316,56 +325,286 @@ function sliceSurrogateSafeMin(str, targetChars, minChars = 0) {
       end = end - 1 >= minChars ? end - 1 : Math.min(s.length, end + 1);
     }
   }
-  return s.slice(0, end);
+  return end;
+}
+
+function sliceSurrogateSafeMin(str, targetChars, minChars = 0) {
+  const s = String(str ?? "");
+  if (targetChars >= s.length) return s;
+  return s.slice(0, surrogateSafeEnd(s, targetChars, minChars));
+}
+
+function sliceBoundaryAware(str, maxEnd, minChars = 1) {
+  const s = String(str ?? "");
+  if (!s.length) return "";
+  if (maxEnd >= s.length) return s;
+  const lo = Math.max(1, Math.min(s.length, Math.floor(minChars) || 1));
+  const hi = surrogateSafeEnd(s, Math.max(lo, Math.floor(maxEnd)), lo);
+  if (hi >= s.length) return s;
+
+  // Already on a clean line boundary (and \r\n-safe)
+  if (s[hi - 1] === "\n") return s.slice(0, hi);
+  if (s[hi] === "\n") {
+    if (s[hi - 1] === "\r") {
+      if (hi - 1 >= 1) return s.slice(0, hi - 1);
+      return s.slice(0, Math.min(s.length, hi + 1));
+    }
+    return s.slice(0, hi);
+  }
+
+  const floor = Math.max(lo, hi - Math.min(120, Math.floor(hi * 0.2)));
+
+  // Tier 1: newline (\r\n-safe)
+  const nlIdx = s.lastIndexOf("\n", hi - 1);
+  if (nlIdx >= floor) {
+    if (nlIdx > 0 && s[nlIdx - 1] === "\r") {
+      if (nlIdx - 1 >= lo) return s.slice(0, nlIdx - 1);
+      if (nlIdx + 1 <= hi) return s.slice(0, nlIdx + 1);
+    } else {
+      return s.slice(0, nlIdx);
+    }
+  }
+
+  // Tier 2: whitespace boundary (never split \r\n)
+  const wsFloor = Math.max(floor, hi - 40);
+  if ((/\s/.test(s[hi]) || /\s/.test(s[hi - 1])) && !(s[hi - 1] === "\r" && s[hi] === "\n")) {
+    return s.slice(0, hi);
+  }
+  for (let i = hi - 1; i >= wsFloor; i--) {
+    if (/\s/.test(s[i])) {
+      if (s[i] === "\n" && i > 0 && s[i - 1] === "\r") {
+        if (i - 1 >= lo) return s.slice(0, i - 1);
+        continue;
+      }
+      if (i >= lo) return s.slice(0, i);
+    }
+  }
+
+  // Tier 3: CJK clause punctuation (keep punctuation attached to its clause)
+  const cjkRe = /[。！？；，、）】》」』]/;
+  for (let i = hi - 1; i >= wsFloor; i--) {
+    if (cjkRe.test(s[i])) {
+      const cut = i + 1;
+      if (cut >= lo && cut <= hi) return s.slice(0, cut);
+    }
+  }
+
+  // Fallback: surrogate-safe hi
+  return s.slice(0, hi);
+}
+
+function compactElementsHint(snap) {
+  const shown = Array.isArray(snap.elementsCompact) ? snap.elementsCompact.length : 0;
+  const total = Number(snap.elementsTotal) || shown;
+  const dlg =
+    snap.activeDialog?.container && !snap.container
+      ? `；浮层可用 container:${JSON.stringify(snap.activeDialog.container)}`
+      : "";
+  return `紧凑快照返回 ${shown}/${total} 个元素，更多用 browser_read_page（maxElements/container）${dlg}。`;
 }
 
 function trimCompactPostActionSnapshot(snap) {
   let bytes = readUtf8Bytes(JSON.stringify(snap));
   if (bytes <= POST_ACTION_COMPACT_BUDGET_BYTES) return snap;
 
-  if (Array.isArray(snap.elementsCompact) && snap.elementsCompact.length > 120) {
-    snap.elementsCompact = snap.elementsCompact.slice(0, 120);
-    snap.elementsTruncated = true;
+  // Step 0: 防御性剔除任何 skipped 隐藏帧（绝不删可见帧）
+  if (Array.isArray(snap.frames) && snap.frames.some((f) => f && f.skipped)) {
+    const kept = snap.frames.filter((f) => !(f && f.skipped));
+    if (kept.length) {
+      snap.frames = kept;
+    } else {
+      delete snap.frames;
+      if (Array.isArray(snap._fromPage)) snap._fromPage = snap._fromPage.filter((k) => k !== "frames");
+    }
     bytes = readUtf8Bytes(JSON.stringify(snap));
+    if (bytes <= POST_ACTION_COMPACT_BUDGET_BYTES) return snap;
   }
 
-  if (bytes > POST_ACTION_COMPACT_BUDGET_BYTES && typeof snap.text === "string" && snap.text.length > 200) {
+  const hasEls = Array.isArray(snap.elementsCompact);
+  const hasText = typeof snap.text === "string";
+
+  // Step 1 & 2: 工作保守的双桶均衡预算分配（正文约 40% / 上限 3,500 B，余量互借）
+  const elBytes = hasEls ? readUtf8Bytes(JSON.stringify(snap.elementsCompact)) : 0;
+  const textBytes = hasText ? readUtf8Bytes(JSON.stringify(snap.text)) : 0;
+  const hintReserve =
+    (snap.truncatedHint ? 0 : 120) +
+    (snap.textHint ? 0 : 130) +
+    (snap.nextTextOffset !== undefined ? 0 : 24);
+  const overheadBytes = Math.max(0, bytes - elBytes - textBytes) + hintReserve;
+  const availBytes = Math.max(0, POST_ACTION_COMPACT_BUDGET_BYTES - overheadBytes);
+
+  const textTarget = Math.min(3500, Math.max(Math.min(1800, Math.floor(availBytes * 0.45)), Math.floor(availBytes * 0.40)));
+  let textAlloc = Math.min(textBytes, textTarget);
+  let elAlloc = Math.max(0, availBytes - textAlloc);
+  if (elBytes < elAlloc) {
+    elAlloc = elBytes;
+    textAlloc = Math.min(textBytes, Math.max(0, availBytes - elAlloc));
+  } else if (textBytes < textAlloc) {
+    textAlloc = textBytes;
+    elAlloc = Math.max(0, availBytes - textAlloc);
+  }
+
+  // Step 3: O(N) 单遍裁剪 elementsCompact（硬顶 120，保留 min(10, len) 下限）
+  const hadElHint = typeof snap.truncatedHint === "string" && snap.truncatedHint.length > 0;
+  let elsTrimmed = false;
+  if (hasEls && snap.elementsCompact.length > 0) {
+    const origElCount = snap.elementsCompact.length;
+    const maxCap = Math.min(120, origElCount);
+    const minKeep = Math.min(10, maxCap);
+    let used = 2; // "[]"
+    let keep = 0;
+    for (let i = 0; i < maxCap; i++) {
+      const itemBytes = readUtf8Bytes(JSON.stringify(snap.elementsCompact[i])) + (i > 0 ? 1 : 0);
+      if (keep >= minKeep && used + itemBytes > elAlloc) break;
+      used += itemBytes;
+      keep++;
+    }
+    if (keep < origElCount) {
+      snap.elementsCompact = snap.elementsCompact.slice(0, keep);
+      snap.elementsTruncated = true;
+      elsTrimmed = true;
+    }
+  }
+  const shownEls = hasEls ? snap.elementsCompact.length : 0;
+  const totalEls = Number(snap.elementsTotal) || shownEls;
+  if (elsTrimmed || (hadElHint && snap.elementsTruncated && shownEls < totalEls)) {
+    snap.truncatedHint = compactElementsHint(snap);
+  }
+  bytes = readUtf8Bytes(JSON.stringify(snap));
+  if (bytes <= POST_ACTION_COMPACT_BUDGET_BYTES) return snap;
+
+  // Step 4: 先剔除附加的可见 iframe 正文，再按边界感知无损裁剪 topText
+  let droppedIframeText = false;
+  if (hasText && snap.text.length > 0) {
     const origText = snap.text;
     const baseOff = Number(snap.textOffset) || 0;
-    const total = Number(snap.textTotal) || origText.length;
-    const minChars = Math.min(200, origText.length);
-    let curLen = origText.length;
-    for (let iter = 0; iter < 8 && bytes > POST_ACTION_COMPACT_BUDGET_BYTES && curLen > minChars; iter++) {
-      const excess = bytes - POST_ACTION_COMPACT_BUDGET_BYTES;
-      const textBytes = Math.max(1, readUtf8Bytes(snap.text));
-      const keepBytes = Math.max(200, textBytes - excess - 140);
-      let nextLen = Math.floor(curLen * (keepBytes / textBytes));
-      if (nextLen >= curLen) nextLen = curLen - Math.max(1, Math.ceil((curLen - minChars) / 2));
-      nextLen = Math.max(minChars, nextLen);
-      snap.text = sliceSurrogateSafeMin(origText, nextLen, minChars);
-      curLen = snap.text.length;
-      const nextOff = baseOff + curLen;
-      const left = Math.max(0, total - nextOff);
+    const topTotal = Number.isFinite(Number(snap.textTotal)) ? Math.max(0, Number(snap.textTotal)) : origText.length;
+    const topLen = Math.min(origText.length, Math.max(0, topTotal - baseOff));
+    const hadIframeText = origText.length > topLen;
+
+    if (hadIframeText) {
+      snap.text = origText.slice(0, topLen);
+      droppedIframeText = true;
       snap.textTruncated = true;
-      snap.nextTextOffset = nextOff;
-      snap.textHint =
-        `顶层正文共 ${total} 字符，操作后紧凑快照已控流返回 ${curLen} 字符（还剩 ${left} 字符）：` +
-        `续读请传 browser_read_page({ textOffset: ${nextOff} })。`;
+      const topLeft = Math.max(0, topTotal - baseOff - topLen);
+      if (topLeft > 0) {
+        const nextOff = baseOff + topLen;
+        snap.nextTextOffset = nextOff;
+        snap.textHint = `正文共 ${topTotal} 字符，返回 ${topLen} 字符（iframe 正文已省）：续读 browser_read_page({ textOffset: ${nextOff} })。`;
+      } else {
+        delete snap.nextTextOffset;
+        snap.textHint = `顶层正文已给全（${topTotal} 字符），iframe 正文因紧凑控流省略：读帧内正文请调 browser_read_page。`;
+      }
       bytes = readUtf8Bytes(JSON.stringify(snap));
-      if (curLen <= minChars) break;
+      if (bytes <= POST_ACTION_COMPACT_BUDGET_BYTES) return snap;
+    }
+
+    const topText = hadIframeText ? origText.slice(0, topLen) : origText;
+    const minChars = Math.min(200, topText.length);
+    if (topText.length > minChars) {
+      let curLen = topText.length;
+      for (let iter = 0; iter < 10 && bytes > POST_ACTION_COMPACT_BUDGET_BYTES && curLen > minChars; iter++) {
+        const excess = bytes - POST_ACTION_COMPACT_BUDGET_BYTES;
+        const curTextBytes = Math.max(1, readUtf8Bytes(JSON.stringify(snap.text)));
+        const keepBytes = Math.max(1, curTextBytes - excess - (iter === 0 ? 48 : 24));
+        let targetLen = Math.floor(curLen * (keepBytes / curTextBytes));
+        if (targetLen >= curLen) targetLen = curLen - Math.max(1, Math.ceil((curLen - minChars) / 2));
+        targetLen = Math.max(minChars, targetLen);
+        let sliced = sliceBoundaryAware(topText, targetLen, minChars);
+        if (sliced.length >= curLen) {
+          const forced = Math.max(minChars, curLen - Math.max(1, Math.ceil((curLen - minChars) / 2)));
+          sliced = sliceBoundaryAware(topText, forced, minChars);
+          if (sliced.length >= curLen) sliced = sliceSurrogateSafeMin(topText, forced, minChars);
+        }
+        if (sliced.length >= curLen) break;
+        snap.text = sliced;
+        curLen = snap.text.length;
+        const nextOff = baseOff + curLen;
+        const left = Math.max(0, topTotal - nextOff);
+        snap.textTruncated = true;
+        if (nextOff < topTotal) {
+          snap.nextTextOffset = nextOff;
+          snap.textHint =
+            `正文共 ${topTotal} 字符，返回 ${curLen} 字符（剩 ${left}${droppedIframeText ? "，含省略 iframe 正文" : ""}）：` +
+            `续读 browser_read_page({ textOffset: ${nextOff} })。`;
+        } else {
+          delete snap.nextTextOffset;
+          if (droppedIframeText) {
+            snap.textHint = `顶层正文已给全（${topTotal} 字符），iframe 正文因紧凑控流省略：读帧内正文请调 browser_read_page。`;
+          } else {
+            delete snap.textHint;
+          }
+        }
+        bytes = readUtf8Bytes(JSON.stringify(snap));
+        if (curLen <= minChars) break;
+      }
     }
   }
 
+  // Step 5: 最终硬顶守卫（必要时继续收缩元素表与正文，确保 <= 8,500 B）
   while (
     bytes > POST_ACTION_COMPACT_BUDGET_BYTES &&
     Array.isArray(snap.elementsCompact) &&
-    snap.elementsCompact.length > 10
+    snap.elementsCompact.length > 0
   ) {
-    const nextCount = Math.max(10, Math.floor(snap.elementsCompact.length * 0.75));
-    if (nextCount >= snap.elementsCompact.length) break;
+    const len = snap.elementsCompact.length;
+    const nextCount = len > 10 ? Math.max(10, Math.floor(len * 0.75)) : Math.max(0, Math.floor(len * 0.5));
+    if (nextCount >= len) break;
     snap.elementsCompact = snap.elementsCompact.slice(0, nextCount);
     snap.elementsTruncated = true;
+    snap.truncatedHint = compactElementsHint(snap);
     bytes = readUtf8Bytes(JSON.stringify(snap));
+  }
+
+  if (bytes > POST_ACTION_COMPACT_BUDGET_BYTES && hasText && snap.text.length > 0) {
+    const baseOff = Number(snap.textOffset) || 0;
+    const topTotal = Number.isFinite(Number(snap.textTotal)) ? Math.max(0, Number(snap.textTotal)) : snap.text.length;
+    const curText = snap.text;
+    const prevTruncated = snap.textTruncated;
+    const prevHint = snap.textHint;
+    const prevNextOff = snap.nextTextOffset;
+
+    const applyStep5Text = (cand) => {
+      snap.text = cand;
+      if (cand.length === curText.length) {
+        snap.textTruncated = prevTruncated;
+        if (prevNextOff !== undefined) snap.nextTextOffset = prevNextOff;
+        else delete snap.nextTextOffset;
+        if (prevHint !== undefined) snap.textHint = prevHint;
+        else delete snap.textHint;
+        return;
+      }
+      const nextOff = baseOff + cand.length;
+      snap.textTruncated = true;
+      if (nextOff < topTotal) {
+        snap.nextTextOffset = nextOff;
+        snap.textHint =
+          `正文共 ${topTotal} 字符，返回 ${cand.length} 字符${droppedIframeText ? "（含省略 iframe 正文）" : ""}：` +
+          `续读 browser_read_page({ textOffset: ${nextOff} })。`;
+      } else {
+        delete snap.nextTextOffset;
+        if (droppedIframeText) {
+          snap.textHint = `顶层正文已给全（${topTotal} 字符），iframe 正文因紧凑控流省略：读帧内正文请调 browser_read_page。`;
+        } else {
+          delete snap.textHint;
+        }
+      }
+    };
+
+    let lo = 0;
+    let hi = curText.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi + 1) / 2);
+      const cand = mid > 0 ? sliceSurrogateSafeMin(curText, mid, 0) : "";
+      applyStep5Text(cand);
+      if (readUtf8Bytes(JSON.stringify(snap)) <= POST_ACTION_COMPACT_BUDGET_BYTES) lo = mid;
+      else hi = mid - 1;
+    }
+    const finalCand = lo > 0 ? sliceBoundaryAware(curText, lo, 1) : "";
+    applyStep5Text(finalCand);
+    if (readUtf8Bytes(JSON.stringify(snap)) > POST_ACTION_COMPACT_BUDGET_BYTES) {
+      applyStep5Text(lo > 0 ? sliceSurrogateSafeMin(curText, lo, 0) : "");
+    }
   }
   return snap;
 }

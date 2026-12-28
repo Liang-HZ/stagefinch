@@ -72,22 +72,29 @@ function fallbackFav() {
 function surfaceText(s) {
   if (s === "cli") return "CLI";
   if (s === "app") return L("桌面端", "Desktop");
+  if (s === "ide") return "IDE";
+  if (s === "web") return L("网页端", "Web");
   return null;
 }
 
 /*
- * 「谁在开这一组」——四段身份，最多占两行：
+ * 「谁在开这一组」——规范身份，最多占两行（加上卡头 .label 共 3 行）：
  *
- *   Claude Code · 桌面端 · stagefinch          ← 谁、什么形态、开在哪
- *   修 sid 漂移与组认领                         ← 这段对话叫什么
+ *   Claude Code · 桌面端  [stagefinch (main)]    ← 谁、什么形态、哪个仓库/分支
+ *   修 sid 漂移与组认领 › 子任务名                ← 这段对话叫什么 / 当前子任务（自动去重）
  *
  * 每一段都是别人给的任意字符串，只用 textContent，不拼 HTML。
  */
-function agentTag(t) {
+function agentTag(t, opts = {}) {
   const frag = document.createDocumentFragment();
+  const brand = t.agentBrand || t.agent || null;
   const surface = surfaceText(t.agentSurface);
-  const who = [t.agent, surface].filter(Boolean).join(" · ");
-  if (who || t.agentWorkspace) {
+  const who = [brand, surface].filter(Boolean).join(" · ");
+  const wsName = t.agentGitRepo || t.agentWorkspace || null;
+  const branch = t.agentGitBranch || null;
+  const wsText = wsName ? (branch ? `${wsName} (${branch})` : wsName) : branch || null;
+
+  if (who || wsText) {
     const line = document.createElement("div");
     line.className = "agent";
     if (who) {
@@ -96,39 +103,67 @@ function agentTag(t) {
       w.textContent = who;
       line.append(w);
     }
-    if (t.agentWorkspace) {
+    if (wsText) {
       const ws = document.createElement("span");
       ws.className = "ws";
-      ws.textContent = (who ? "· " : "") + t.agentWorkspace;
+      ws.textContent = wsText;
       line.append(ws);
     }
     const tip = [];
-    if (t.agentVersion) tip.push(L(`版本 ${t.agentVersion}`, `Version ${t.agentVersion}`));
-    if (t.agentWorkspace) {
+    if (brand || t.agentVersion) {
+      const ver = t.agentVersion ? `v${String(t.agentVersion).replace(/^v/i, "")}` : null;
+      const clientLine = [brand, ver].filter(Boolean).join(" ");
+      tip.push(L(`客户端：${clientLine}`, `Client: ${clientLine}`));
+    }
+    const rawId = t.agentRawName || (t.agentReported && t.agentReported !== brand ? t.agentReported : null);
+    if (rawId && rawId !== brand) {
+      tip.push(L(`原始客户端 ID：${rawId}`, `Raw client ID: ${rawId}`));
+    }
+    if (t.agentGitRepo) {
+      const repoLine = branch ? `${t.agentGitRepo} (${branch})` : t.agentGitRepo;
+      tip.push(L(`Git 仓库：${repoLine}`, `Git repo: ${repoLine}`));
+    } else if (t.agentWorkspace) {
+      const wsTip = branch ? `${t.agentWorkspace} (${branch})` : t.agentWorkspace;
       tip.push(
         t.agentWorkspaceKind === "git"
-          ? L(`Git 仓库：${t.agentWorkspace}`, `Git repo: ${t.agentWorkspace}`)
-          : L(`工作目录：${t.agentWorkspace}`, `Workspace: ${t.agentWorkspace}`)
+          ? L(`Git 仓库：${wsTip}`, `Git repo: ${wsTip}`)
+          : L(`工作目录：${wsTip}`, `Workspace: ${wsTip}`)
       );
+    } else if (branch) {
+      tip.push(L(`Git 分支：${branch}`, `Git branch: ${branch}`));
+    }
+    if (t.agentGitWorktree) {
+      tip.push(L(`Worktree：${t.agentGitWorktree}`, `Worktree: ${t.agentGitWorktree}`));
+    }
+    if (t.agentWorkspacePath) {
+      tip.push(L(`路径：${t.agentWorkspacePath}`, `Path: ${t.agentWorkspacePath}`));
     }
     if (tip.length) line.title = tip.join("\n");
     frag.append(line);
   }
-  if (t.agentSession || t.agentTask) {
+
+  const norm = (v) => (typeof v === "string" ? v.trim() : "");
+  const line1Norm = norm(opts.line1 !== undefined ? opts.line1 : t.label);
+  const rawSession = norm(t.agentSession);
+  const rawTask = norm(t.agentTask);
+  const sessionPart = rawSession && !opts.promotedSession && rawSession !== line1Norm ? rawSession : null;
+  const taskPart = rawTask && rawTask !== line1Norm && rawTask !== rawSession ? rawTask : null;
+
+  if (sessionPart || taskPart) {
     const line = document.createElement("div");
     line.className = "agent asess";
-    line.textContent = [t.agentSession, t.agentTask].filter(Boolean).join(" › ");
+    line.textContent = [sessionPart, taskPart].filter(Boolean).join(" › ");
     const tip = [];
-    if (t.agentSession) tip.push(L(`这段对话的标题：${t.agentSession}`, `Session: ${t.agentSession}`));
-    if (t.agentTask) {
+    if (sessionPart) tip.push(L(`这段对话的标题：${sessionPart}`, `Session: ${sessionPart}`));
+    if (taskPart) {
       tip.push(
         L(
-          `正在动手的子任务：${t.agentTask}${t.agentTaskType ? `（${t.agentTaskType}）` : ""}`,
-          `Active subagent: ${t.agentTask}${t.agentTaskType ? ` (${t.agentTaskType})` : ""}`
+          `正在动手的子任务：${taskPart}${t.agentTaskType ? `（${t.agentTaskType}）` : ""}`,
+          `Active subagent: ${taskPart}${t.agentTaskType ? ` (${t.agentTaskType})` : ""}`
         )
       );
     }
-    line.title = tip.join("\n");
+    if (tip.length) line.title = tip.join("\n");
     frag.append(line);
   }
   return frag;
@@ -1028,6 +1063,8 @@ function render(s) {
 
       const headRow = document.createElement("div");
       headRow.className = "sess-head";
+      const topRow = document.createElement("div");
+      topRow.className = "sess-top";
       if (sel) {
         const allCb = document.createElement("input");
         allCb.type = "checkbox";
@@ -1037,19 +1074,17 @@ function render(s) {
           for (const t of tabs) sel.set(t.tabId, allCb.checked);
           rerender();
         });
-        headRow.append(allCb);
+        topRow.append(allCb);
       }
       const dot = document.createElement("span");
       dot.className = "sdot";
       const label = document.createElement("span");
       label.className = "label";
-      label.textContent = first.label || first.title || L("(无标题)", "(Untitled)");
-      label.title = first.label || "";
-      const titleCol = document.createElement("div");
-      titleCol.className = "sess-title";
-      titleCol.append(label);
-      titleCol.append(agentTag(first));
-      headRow.append(dot, titleCol);
+      const promotedSession = !first.label && !!first.agentSession;
+      const line1Text = first.label || first.agentSession || first.title || L("(无标题)", "(Untitled)");
+      label.textContent = line1Text;
+      label.title = first.label || first.agentSession || first.title || "";
+      topRow.append(dot, label);
 
       if (first.dormant) {
         const chip = document.createElement("span");
@@ -1059,21 +1094,21 @@ function render(s) {
           "这个任务的 agent 进程已经退出。页面先留着（对话可能还没结束），闲置一段时间后自动回收；你还在看的页不会被关。",
           "This task's MCP server exited. Tabs stay open in case the chat resumes and auto-clean after 15 minutes idle; tabs you view are never closed."
         );
-        headRow.append(chip);
+        topRow.append(chip);
       } else {
         const cTxt = chipText(first.state);
         if (cTxt) {
           const chip = document.createElement("span");
           chip.className = "chip " + first.state;
           chip.textContent = cTxt;
-          headRow.append(chip);
+          topRow.append(chip);
         }
       }
       if (!sel) {
         const n = document.createElement("span");
         n.className = "tabn";
         n.textContent = isZh() ? `${tabs.length} 页` : `${tabs.length} ${tabs.length === 1 ? "tab" : "tabs"}`;
-        headRow.append(n);
+        topRow.append(n);
         const heldIds = tabs.filter((t) => t.held).map((t) => t.tabId);
         if (heldIds.length) {
           const back = document.createElement("button");
@@ -1095,7 +1130,7 @@ function render(s) {
               refresh();
             });
           });
-          headRow.append(back);
+          topRow.append(back);
         }
         const takeable = tabs.filter((t) => !t.held);
         if (takeable.length === 1) {
@@ -1118,7 +1153,7 @@ function render(s) {
               refresh();
             });
           });
-          headRow.append(rel);
+          topRow.append(rel);
         } else if (takeable.length > 1) {
           const rel = document.createElement("button");
           rel.className = "rel-btn";
@@ -1131,9 +1166,10 @@ function render(s) {
             selecting.set(key, new Map(tabs.map((t) => [t.tabId, false])));
             rerender();
           });
-          headRow.append(rel);
+          topRow.append(rel);
         }
       }
+      headRow.append(topRow, agentTag(first, { line1: first.label || first.agentSession || "", promotedSession }));
       card.append(headRow);
 
       for (const t of tabs) {
@@ -1227,9 +1263,14 @@ function render(s) {
 
       const headRow = document.createElement("div");
       headRow.className = "sess-head";
+      const topRow = document.createElement("div");
+      topRow.className = "sess-top";
       const label = document.createElement("span");
       label.className = "label";
-      label.textContent = g.title || L("(无标题)", "(Untitled)");
+      const gPromoted = !g.title && !!g.agentSession;
+      const gLine1 = g.title || g.agentSession || L("(无标题)", "(Untitled)");
+      label.textContent = gLine1;
+      label.title = g.title || g.agentSession || "";
       const dot = document.createElement("span");
       dot.className = "sdot";
       const chip = document.createElement("span");
@@ -1244,21 +1285,29 @@ function render(s) {
             "扩展重载或浏览器重启前留下的 agent 标签组，现在没有会话在管它",
             "Leftover agent tab group from before a reload or restart, no longer owned by an active session"
           );
-      const titleCol = document.createElement("div");
-      titleCol.className = "sess-title";
-      titleCol.append(label);
-      if (g.agent || g.agentWorkspace || g.agentSession) {
-        titleCol.append(
-          agentTag({
-            agent: g.agent,
-            agentSurface: g.agentSurface,
-            agentWorkspace: g.agentWorkspace,
-            agentWorkspaceKind: g.agentWorkspaceKind,
-            agentSession: g.agentSession,
-          })
+      topRow.append(dot, label, chip);
+      headRow.append(topRow);
+      if (g.agent || g.agentBrand || g.agentSurface || g.agentWorkspace || g.agentGitRepo || g.agentGitBranch || g.agentSession) {
+        headRow.append(
+          agentTag(
+            {
+              agent: g.agent,
+              agentBrand: g.agentBrand,
+              agentRawName: g.agentRawName,
+              agentVersion: g.agentVersion,
+              agentSurface: g.agentSurface,
+              agentWorkspace: g.agentWorkspace,
+              agentWorkspaceKind: g.agentWorkspaceKind,
+              agentWorkspacePath: g.agentWorkspacePath,
+              agentGitRepo: g.agentGitRepo,
+              agentGitBranch: g.agentGitBranch,
+              agentGitWorktree: g.agentGitWorktree,
+              agentSession: g.agentSession,
+            },
+            { line1: g.title || g.agentSession || "", promotedSession: gPromoted }
+          )
         );
       }
-      headRow.append(dot, titleCol, chip);
       card.append(headRow);
 
       for (const t of g.tabs) {

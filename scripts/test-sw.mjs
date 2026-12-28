@@ -4760,8 +4760,8 @@ function keepMoving(st, bx, stopAfter = Infinity) {
   check("maxText:0 真的不返回正文（以前被 || 吃成默认值）", lite.text === "", JSON.stringify(lite.text));
   check("maxText:0 仍然给出元素表", (lite.elements || []).length === 1, JSON.stringify(lite.elements));
   check("自己说不要正文，就不是「被截断」", lite.textTruncated === false, String(lite.textTruncated));
-  check("但要说清这一页确实有多少正文", /7 字符/.test(lite.textHint || ""), lite.textHint);
-  check("不给「续读把 textOffset 设成 0」这种死循环提示", !/textOffset/.test(lite.textHint || ""), lite.textHint);
+  check("textTotal 仍如实报出顶层正文总字符数", lite.textTotal === 7, String(lite.textTotal));
+  check("maxText:0 省略冗余的 textHint（避免静态提示噪声）", lite.textHint === undefined, String(lite.textHint));
   const rr = await T.refresh_refs({});
   check("refresh_refs 只给元素表", (rr.elements || []).length === 1 && rr.text === undefined, JSON.stringify(rr));
   check("refresh_refs 的 ref 与 read_page 同号", rr.elements[0].ref === full.elements[0].ref, `${rr.elements[0].ref} vs ${full.elements[0].ref}`);
@@ -4915,7 +4915,7 @@ function keepMoving(st, bx, stopAfter = Infinity) {
   check("maxElements:0 仍然返回正文", only.text === "这一页的正文", only.text);
   check("maxElements:0 照常报出整页元素总数", only.elementsTotal === 12, String(only.elementsTotal));
   check("自己说不要，就不是「被截断」", only.elementsTruncated === false, String(only.elementsTruncated));
-  check("但要说清这些元素这次没有 ref、点不了", /ref|点不了/.test(only.truncatedHint || ""), only.truncatedHint);
+  check("maxElements:0 省略冗余的 truncatedHint（elementsTotal 已报总数）", only.truncatedHint === undefined, String(only.truncatedHint));
 
   const rr = await T.refresh_refs({ maxElements: 0 });
   check("refresh_refs 的产出全靠元素表，0 在那边不生效", (rr.elements || []).length === 12, String((rr.elements || []).length));
@@ -7145,8 +7145,9 @@ console.log("\n\x1b[1memulate：仿真下发 + 回读校验 + 显式还原\x1b[0
   check("new_tab 不再释放前一个标签页", st.detached.length === 0, JSON.stringify(st.detached));
   check("三个标签页同时 attach 着", [a, b, c].every((t) => st.attached.includes(t.tabId)));
   check("new_tab 把 tabId 放在返回值最前面", Object.keys(a)[0] === "tabId", JSON.stringify(Object.keys(a)));
-  check("new_tab 明确要求后续操作带上这个 tabId", new RegExp(`tabId: ${a.tabId}`).test(a.useTabId || ""), a.useTabId);
-  check("new_tab 说清并行任务里为什么必须带", /并行/.test(a.useTabId || ""), a.useTabId);
+  check("单页持有时省略 useTabId（减少冗余噪声）", a.useTabId === undefined, String(a.useTabId));
+  check("持有 >1 页时 new_tab 明确要求并行操作带 tabId", new RegExp(`tabId: ${b.tabId}`).test(b.useTabId || "") && /并行/.test(b.useTabId || ""), b.useTabId);
+  check("第三页同样带精确 tabId 字面量与页数", new RegExp(`tabId: ${c.tabId}`).test(c.useTabId || "") && /3 页/.test(c.useTabId || ""), c.useTabId);
   check("new_tab 报出本会话现在持有几个", c.sessionTabCount === 3, String(c.sessionTabCount));
 
   const s = await T.status({}, "s1");
@@ -21382,6 +21383,240 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
           JSON.stringify({ crossSaveMsg, leaks: uxEnLeaks.map((n) => n.textContent || n.placeholder) })
         );
       }
+
+      // (6) 通用 Agent 身份卡片渲染、去重、Worktree 展示、4 种形态与完整诊断 tooltip
+      {
+        const idPayload = {
+          connected: true,
+          nativeInstalled: true,
+          version: "0.65.1",
+          sessions: [
+            // Card 1: Gemini App 修复场景（干净品牌 + 桌面端 + repo/branch + 独立 session，tooltip 含 rawId 与 path）
+            {
+              session: "s-gem",
+              tabId: 501,
+              title: "杭州天气 - Google Search",
+              url: "https://www.google.com/search?q=hangzhou",
+              label: "杭州天气查询",
+              color: "blue",
+              state: "running",
+              agent: "Gemini App",
+              agentBrand: "Gemini App",
+              agentRawName: "gemini-stagefinch-0e9bc4-client",
+              agentVersion: "1.159.5",
+              agentSurface: "app",
+              agentWorkspace: "stagefinch",
+              agentWorkspaceKind: "git",
+              agentWorkspacePath: "/workspace/repos/stagefinch",
+              agentGitRepo: "stagefinch",
+              agentGitBranch: "main",
+              agentGitWorktree: null,
+              agentSession: "杭州周末出行规划",
+              agentTask: null,
+              agentTaskType: null,
+            },
+            // Card 2: linked worktree + session === label 去重（不显示随机 worktree 目录名，隐藏第 3 行）
+            {
+              session: "s-wt",
+              tabId: 502,
+              title: "Git Docs",
+              url: "https://git-scm.com/docs/git-worktree",
+              label: "修 worktree 解析",
+              color: "green",
+              state: "running",
+              agent: "Claude Code",
+              agentBrand: "Claude Code",
+              agentRawName: "claude-code",
+              agentVersion: "2.1.226",
+              agentSurface: "cli",
+              agentWorkspace: "agent-a2edbaa72",
+              agentWorkspaceKind: "git",
+              agentWorkspacePath: "/workspace/repos/stagefinch/.claude/worktrees/agent-a2edbaa72",
+              agentGitRepo: "stagefinch",
+              agentGitBranch: "fix/worktree-id",
+              agentGitWorktree: "agent-a2edbaa72",
+              agentSession: "修 worktree 解析",
+              agentTask: null,
+              agentTaskType: null,
+            },
+            // Card 3: 无 label 时 session 提升至 Line 1，第 3 行仅显示不同的 subagent task；ide 形态
+            {
+              session: "s-ide",
+              tabId: 503,
+              title: "PR Review",
+              url: "https://github.com/org/repo/pull/1",
+              label: null,
+              color: "purple",
+              state: "running",
+              agent: "Cursor",
+              agentBrand: "Cursor",
+              agentRawName: "cursor-mcp",
+              agentVersion: "0.48.0",
+              agentSurface: "ide",
+              agentWorkspace: "webapp",
+              agentWorkspaceKind: "git",
+              agentWorkspacePath: "/tmp/webapp",
+              agentGitRepo: "webapp",
+              agentGitBranch: "feat/ui",
+              agentGitWorktree: null,
+              agentSession: "Review PR #1",
+              agentTask: "Inspect diff",
+              agentTaskType: "reviewer",
+            },
+            // Card 4: web 形态 + task === session 去重（仅显示一次）
+            {
+              session: "s-web",
+              tabId: 504,
+              title: "Dashboard",
+              url: "https://app.example.com",
+              label: "Check Metrics",
+              color: "orange",
+              state: "running",
+              agent: "ChatGPT",
+              agentBrand: "ChatGPT",
+              agentRawName: "ChatGPT",
+              agentVersion: null,
+              agentSurface: "web",
+              agentWorkspace: "docs-dir",
+              agentWorkspaceKind: "dir",
+              agentWorkspacePath: "/workspace/docs-dir",
+              agentGitRepo: null,
+              agentGitBranch: null,
+              agentGitWorktree: null,
+              agentSession: "Weekly KPI",
+              agentTask: "Weekly KPI",
+              agentTaskType: null,
+            },
+          ],
+          orphans: [
+            {
+              groupId: 901,
+              title: "Orphan Session",
+              color: "cyan",
+              reclaimable: false,
+              agent: "Antigravity",
+              agentBrand: "Antigravity",
+              agentRawName: "antigravity-client",
+              agentVersion: "1.0.0",
+              agentSurface: "app",
+              agentWorkspace: "stagefinch",
+              agentWorkspaceKind: "git",
+              agentWorkspacePath: "/workspace/repos/stagefinch",
+              agentGitRepo: "stagefinch",
+              agentGitBranch: "feat/id",
+              agentGitWorktree: null,
+              agentSession: "Orphan Session",
+              tabs: [{ tabId: 505, title: "Docs", url: "https://example.com/orphan" }],
+            },
+          ],
+          selfProfile: { profileId: "p_id000001", label: "", note: "", browser: "Chrome 152", isDefault: false, shareHostHints: true },
+          cluster: { defaultProfileId: null, defaultOnline: false, offlineDefault: null, shareHostHints: true, profiles: [] },
+        };
+
+        const zhId = await runPopupWithStatus(idPayload, { lang: "zh-CN" });
+        const enId = await runPopupWithStatus(idPayload, { lang: "en-US" });
+        const zhCards = zhId.byId.get("target")?.querySelectorAll(".sess") || [];
+        const enCards = enId.byId.get("target")?.querySelectorAll(".sess") || [];
+
+        const gCard = zhCards[0];
+        const gWho = gCard?.querySelector(".who")?.textContent || "";
+        const gWs = gCard?.querySelector(".ws")?.textContent || "";
+        const gAsess = gCard?.querySelector(".asess")?.textContent || "";
+        const gTip = gCard?.querySelector(".agent")?.title || "";
+        check(
+          "弹窗身份卡（Gemini App）：显示「Gemini App · 桌面端」+「stagefinch (main)」+ session，不裸露 gemini-stagefinch-0e9bc4-client，tooltip 含 rawId 与 path",
+          gCard?.querySelector(".label")?.textContent === "杭州天气查询" &&
+            gWho === "Gemini App · 桌面端" &&
+            gWs === "stagefinch (main)" &&
+            !gCard.textContent.includes("gemini-stagefinch-0e9bc4-client") &&
+            gAsess === "杭州周末出行规划" &&
+            gTip.includes("gemini-stagefinch-0e9bc4-client") &&
+            gTip.includes("/workspace/repos/stagefinch"),
+          JSON.stringify({ label: gCard?.querySelector(".label")?.textContent, gWho, gWs, gAsess, gTip })
+        );
+
+        const wtCard = zhCards[1];
+        const wtWs = wtCard?.querySelector(".ws")?.textContent || "";
+        const wtAsess = wtCard?.querySelector(".asess");
+        const wtTip = wtCard?.querySelector(".agent")?.title || "";
+        check(
+          "弹窗身份卡（Worktree + 去重）：显示主仓库+分支 stagefinch (fix/worktree-id) 而非随机目录名，session===label 时隐藏第 3 行，tooltip 含 Worktree 与完整路径",
+          wtCard?.querySelector(".who")?.textContent === "Claude Code · CLI" &&
+            wtWs === "stagefinch (fix/worktree-id)" &&
+            !wtWs.includes("agent-a2edbaa72") &&
+            wtAsess === null &&
+            wtTip.includes("agent-a2edbaa72") &&
+            wtTip.includes("/.claude/worktrees/agent-a2edbaa72"),
+          JSON.stringify({ who: wtCard?.querySelector(".who")?.textContent, wtWs, hasAsess: !!wtAsess, wtTip })
+        );
+
+        const ideCard = zhCards[2];
+        check(
+          "弹窗身份卡（IDE + session 提升至 Line 1）：Line 1 显示 session、Line 2 显示 Cursor · IDE + webapp (feat/ui)、Line 3 仅留不同 task（不重复 session）",
+          ideCard?.querySelector(".label")?.textContent === "Review PR #1" &&
+            ideCard?.querySelector(".who")?.textContent === "Cursor · IDE" &&
+            ideCard?.querySelector(".ws")?.textContent === "webapp (feat/ui)" &&
+            ideCard?.querySelector(".asess")?.textContent === "Inspect diff",
+          JSON.stringify({
+            label: ideCard?.querySelector(".label")?.textContent,
+            who: ideCard?.querySelector(".who")?.textContent,
+            ws: ideCard?.querySelector(".ws")?.textContent,
+            asess: ideCard?.querySelector(".asess")?.textContent,
+          })
+        );
+
+        const webCard = zhCards[3];
+        const webTip = webCard?.querySelector(".agent")?.title || "";
+        check(
+          "弹窗身份卡（Web + task===session 去重 + rawId===brand 省略）：显示 ChatGPT · 网页端、Line 3 不重复 Weekly KPI、tooltip 不重复 rawId",
+          webCard?.querySelector(".who")?.textContent === "ChatGPT · 网页端" &&
+            webCard?.querySelector(".ws")?.textContent === "docs-dir" &&
+            webCard?.querySelector(".asess")?.textContent === "Weekly KPI" &&
+            !webTip.includes("原始客户端 ID"),
+          JSON.stringify({ who: webCard?.querySelector(".who")?.textContent, ws: webCard?.querySelector(".ws")?.textContent, asess: webCard?.querySelector(".asess")?.textContent, webTip })
+        );
+
+        const orphanCard = zhCards[4];
+        check(
+          "弹窗孤儿卡：透传扩展字段展示 Antigravity · 桌面端 + stagefinch (feat/id)，且 title===agentSession 时去重隐藏 Line 3",
+          orphanCard?.querySelector(".who")?.textContent === "Antigravity · 桌面端" &&
+            orphanCard?.querySelector(".ws")?.textContent === "stagefinch (feat/id)" &&
+            orphanCard?.querySelector(".asess") === null &&
+            (orphanCard?.querySelector(".agent")?.title || "").includes("antigravity-client"),
+          JSON.stringify({
+            who: orphanCard?.querySelector(".who")?.textContent,
+            ws: orphanCard?.querySelector(".ws")?.textContent,
+            asess: orphanCard?.querySelector(".asess")?.textContent || null,
+            tip: orphanCard?.querySelector(".agent")?.title,
+          })
+        );
+
+        // EN 双语验证：surfaceText 正确映射 Desktop / CLI / IDE / Web，且不含任何中文字符（跳过数据本身里的中文）
+        const enIdeCard = enCards[2];
+        const enWebCard = enCards[3];
+        const enOrphCard = enCards[4];
+        const enCardLeaks = [enIdeCard, enWebCard, enOrphCard]
+          .flatMap((c) => (c ? [c, ...c.querySelectorAll("*")] : []))
+          .filter((n) => CJK_RE.test(String(n.textContent || "")) || CJK_RE.test(String(n.title || "")));
+        check(
+          "弹窗身份卡（EN 双语）：surface 映射为 Desktop / CLI / IDE / Web，tooltip 与去重行零中文泄漏",
+          enCards[0]?.querySelector(".who")?.textContent === "Gemini App · Desktop" &&
+            enIdeCard?.querySelector(".who")?.textContent === "Cursor · IDE" &&
+            enWebCard?.querySelector(".who")?.textContent === "ChatGPT · Web" &&
+            enOrphCard?.querySelector(".who")?.textContent === "Antigravity · Desktop" &&
+            (enIdeCard?.querySelector(".agent")?.title || "").includes("Raw client ID: cursor-mcp") &&
+            enCardLeaks.length === 0 &&
+            zhId.innerHtmlWrites.length === 0 &&
+            enId.innerHtmlWrites.length === 0,
+          JSON.stringify({
+            en0: enCards[0]?.querySelector(".who")?.textContent,
+            en2: enIdeCard?.querySelector(".who")?.textContent,
+            en3: enWebCard?.querySelector(".who")?.textContent,
+            en2Tip: enIdeCard?.querySelector(".agent")?.title,
+            leaks: enCardLeaks.map((n) => n.textContent || n.title),
+          })
+        );
+      }
     }
   }
 
@@ -21537,11 +21772,11 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
         session: "s-busy",
       });
       await tick(30);
-      st.chrome.runtime.onUpdateAvailable._fire({ version: "0.66.0" });
+      st.chrome.runtime.onUpdateAvailable._fire({ version: "9.99.0" });
       await tick(560);
       check(
         "M2 SW onUpdateAvailable：inFlightCalls / 活跃会话期间不重载并持久化 pendingUpdateVersion 到 storage.session",
-        st.runtimeReloads.length === 0 && st.storage["aic-pending-update-ver"] === "0.66.0",
+        st.runtimeReloads.length === 0 && st.storage["aic-pending-update-ver"] === "9.99.0",
         JSON.stringify({ reloads: st.runtimeReloads, stored: st.storage["aic-pending-update-ver"] })
       );
       resolveFetch({ ok: true, status: 200, statusText: "OK", url: "https://example.com/api", redirected: false, headers: {}, body: "ok" });
@@ -21574,7 +21809,7 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
       };
       const pCall = st.sandbox.__onHostMessage({ id: "call-pure-inflight", type: "call", tool: "close_all", args: { scope: "all" }, session: "s-inf" });
       await tick(30);
-      st.chrome.runtime.onUpdateAvailable._fire({ version: "0.66.0" });
+      st.chrome.runtime.onUpdateAvailable._fire({ version: "9.99.0" });
       await tick(560);
       const reloadsDuringInflight = st.runtimeReloads.length;
       const finishQuery = releaseTabsList;
@@ -21593,7 +21828,7 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
       loadSw(stLate);
       await tick(20);
       await stLate.sandbox.__attach(1);
-      stLate.chrome.runtime.onUpdateAvailable._fire({ version: "0.66.0" });
+      stLate.chrome.runtime.onUpdateAvailable._fire({ version: "9.99.0" });
       await tick(560);
       const beforeAlarm = stLate.runtimeReloads.length;
       stLate.chrome.alarms.onAlarm._fire({ name: "aic-late-detach" });
@@ -21613,7 +21848,7 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
       await tick(20);
       let resolveFetch;
       st.fetchMock = () => new Promise((r) => (resolveFetch = r));
-      st.chrome.runtime.onUpdateAvailable._fire({ version: "0.66.0" });
+      st.chrome.runtime.onUpdateAvailable._fire({ version: "9.99.0" });
       await tick(100);
       const tab = await st.sandbox.__TOOLS.new_tab({ url: "https://example.com" }, "s-settle-busy");
       const callP = st.sandbox.__onHostMessage({
@@ -21632,21 +21867,749 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
       await tick(560);
       check(
         "M2 回归 (Bug 1)：500ms settle 窗口内出现活动不消耗 60s 守卫，恢复空闲后自动重载",
-        reloadsWhileBusy === 0 && !guardWhileBusy && st.runtimeReloads.length === 1 && st.localStorage["aic-auto-reload-guard"]?.ver === "0.66.0",
+        reloadsWhileBusy === 0 && !guardWhileBusy && st.runtimeReloads.length === 1 && st.localStorage["aic-auto-reload-guard"]?.ver === "9.99.0",
         JSON.stringify({ reloadsWhileBusy, guardWhileBusy, reloadsAfter: st.runtimeReloads.length, guardAfter: st.localStorage["aic-auto-reload-guard"] })
       );
 
       // e2: SW 空闲重启且 storage.session 已有 aic-pending-update-ver 时，启动恢复后自动触发 500ms 重载
       const stBoot = freshState();
-      stBoot.storage["aic-pending-update-ver"] = "0.66.0";
+      stBoot.storage["aic-pending-update-ver"] = "9.99.0";
       loadSw(stBoot);
       await tick(560);
       check(
         "M2 回归 (Bug 2)：SW 空闲重启并从 storage.session 恢复待生效版本后自动触发重载",
-        stBoot.runtimeReloads.length === 1 && stBoot.localStorage["aic-auto-reload-guard"]?.ver === "0.66.0",
+        stBoot.runtimeReloads.length === 1 && stBoot.localStorage["aic-auto-reload-guard"]?.ver === "9.99.0",
         JSON.stringify({ reloads: stBoot.runtimeReloads, guard: stBoot.localStorage["aic-auto-reload-guard"] })
       );
     }
+  }
+}
+
+// ============================================================ 紧凑快照均衡控流、隐藏帧 URL 精简与精简提示词回归测试
+{
+  // 1. 隐藏 iframe URL 精简、可见跨源帧保留完整 URL、maxElements:0 / compact 省略隐藏帧
+  {
+    const st = freshState();
+    const longPath = "/widget/app/" + "seg/".repeat(70);
+    const hiddenHttpsUrl = `https://widgets.example.com${longPath}?origin=https://example.com&token=${"x".repeat(1200)}#frag`;
+    const hiddenDataUrl = `data:text/html;charset=utf-8;base64,${"A".repeat(2000)}`;
+    const hiddenJsUrl = "javascript:void(document.write('hidden'))";
+    const hiddenAboutUrl = "about:blank";
+    const hiddenBlobUrl = "blob:https://example.com/11111111-2222-3333-4444-555555555555?cache=999";
+    const hiddenExtUrl = "chrome-extension://abcdefghijklmnop/bg.html?secret=1#h";
+    const visibleCrossUrl = "https://other.example.org/embed?id=vis&keep=1#section";
+
+    const fEls = [
+      el("iframe", { id: "h-https", src: hiddenHttpsUrl, box: [0, 0, 0, 0], style: { display: "none" } }),
+      el("iframe", { id: "h-data", src: hiddenDataUrl, box: [0, 0, 0, 0], style: { display: "none" } }),
+      el("iframe", { id: "h-js", src: hiddenJsUrl, box: [0, 0, 0, 0], style: { display: "none" } }),
+      el("iframe", { id: "h-about", src: hiddenAboutUrl, box: [0, 0, 0, 0], style: { display: "none" } }),
+      el("iframe", { id: "h-blob", src: hiddenBlobUrl, box: [0, 0, 0, 0], style: { display: "none" } }),
+      el("iframe", { id: "h-ext", src: hiddenExtUrl, box: [0, 0, 0, 0], style: { display: "none" } }),
+      el("iframe", { id: "v-cross", src: visibleCrossUrl, box: [10, 80, 320, 180] }),
+    ];
+    st.page = makePage([el("button", { id: "main-btn", innerText: "主按钮", box: [0, 0, 80, 30] }), ...fEls], {
+      url: "https://example.com/page",
+      bodyText: "顶层正文",
+    });
+    const subPages = [
+      [21, fEls[0], hiddenHttpsUrl],
+      [22, fEls[1], hiddenDataUrl],
+      [23, fEls[2], hiddenJsUrl],
+      [24, fEls[3], hiddenAboutUrl],
+      [25, fEls[4], hiddenBlobUrl],
+      [27, fEls[5], hiddenExtUrl],
+      [26, fEls[6], visibleCrossUrl],
+    ].map(([frameId, iframeNode, url]) => {
+      const p = makePage([el("button", { innerText: `btn-${frameId}`, box: [5, 5, 60, 20] })], {
+        url,
+        bodyText: frameId === 26 ? "可见子帧正文" : "隐藏子帧正文",
+      });
+      nestFrame(st.page, iframeNode, p);
+      return { frameId, page: p };
+    });
+    st.subFrames = subPages;
+
+    const T = loadSw(st);
+    await T.tab_use({ takeover: true, tabId: 1 }, "s-iframe-url");
+
+    const full = await T.read_page({ maxElements: 50 }, "s-iframe-url");
+    const byFrame = Object.fromEntries((full.frames || []).map((f) => [f.frame, f]));
+    check(
+      "隐藏 https iframe 剥离 query/hash 并截断超长 path（<=201 字符以 … 结尾）",
+      byFrame.f21?.skipped &&
+        !/[?#]/.test(byFrame.f21.url) &&
+        byFrame.f21.url.startsWith("https://widgets.example.com/widget/app/") &&
+        byFrame.f21.url.length === 201 &&
+        byFrame.f21.url.endsWith("…"),
+      JSON.stringify(byFrame.f21)
+    );
+    check(
+      "隐藏 data: iframe 只留媒体头 + ,…（不泄露 base64 负载）",
+      byFrame.f22?.url === "data:text/html;charset=utf-8;base64,…",
+      JSON.stringify(byFrame.f22)
+    );
+    check("隐藏 javascript: iframe 精简为 javascript:", byFrame.f23?.url === "javascript:", JSON.stringify(byFrame.f23));
+    check("隐藏 about:blank 保持 about:blank", byFrame.f24?.url === "about:blank", JSON.stringify(byFrame.f24));
+    check(
+      "隐藏 blob: iframe 剥离 query 且保留 blob origin+uuid",
+      byFrame.f25?.url === "blob:https://example.com/11111111-2222-3333-4444-555555555555",
+      JSON.stringify(byFrame.f25)
+    );
+    check(
+      "隐藏 chrome-extension: iframe 在 Node/Chrome 均保留扩展协议与路径（不退化成 null/...）",
+      byFrame.f27?.url === "chrome-extension://abcdefghijklmnop/bg.html",
+      JSON.stringify(byFrame.f27)
+    );
+    check(
+      "可见跨源 iframe 完整保留原始 URL（含 query 与 hash）",
+      byFrame.f26 && !byFrame.f26.skipped && byFrame.f26.url === visibleCrossUrl,
+      JSON.stringify(byFrame.f26)
+    );
+
+    const textOnly = await T.read_page({ maxElements: 0 }, "s-iframe-url");
+    check(
+      "maxElements:0 省略隐藏帧，但保留可见帧及其完整 URL",
+      (textOnly.frames || []).length === 1 &&
+        textOnly.frames[0].frame === "f26" &&
+        textOnly.frames[0].url === visibleCrossUrl,
+      JSON.stringify(textOnly.frames)
+    );
+
+    const compactSnap = await T.read_page({ compact: true }, "s-iframe-url");
+    check(
+      "compact 模式省略隐藏帧，保留可见帧完整 URL",
+      (compactSnap.frames || []).length === 1 &&
+        compactSnap.frames[0].frame === "f26" &&
+        compactSnap.frames[0].url === visibleCrossUrl,
+      JSON.stringify(compactSnap.frames)
+    );
+  }
+
+  // 2. 紧凑快照双桶均衡分配 + 边界感知无损续读 + truncatedHint 与实际裁剪数一致
+  {
+    const st = freshState();
+    const els = [];
+    for (let i = 0; i < 150; i++) {
+      els.push(
+        el("a", {
+          id: `w-btn-${i}`,
+          href: `https://example.com/weather/day/${i}?unit=c`,
+          innerText: `Forecast day ${i} button`,
+          box: [10, 20 + i * 20, 200, 18],
+        })
+      );
+    }
+    const hiddenAd = el("iframe", {
+      id: "hidden-widget",
+      src: `https://ads.example.com/widget/app?payload=${"z".repeat(4000)}`,
+      box: [0, 0, 0, 0],
+      style: { display: "none" },
+    });
+    const weatherLines = [];
+    for (let i = 0; i < 95; i++) {
+      weatherLines.push(`Hour ${String(i).padStart(2, "0")}:00 Partly Cloudy ${18 + (i % 10)}°C | Wind: ${5 + (i % 9)} km/h | Humidity: ${50 + (i % 30)}%`);
+    }
+    const fullWeatherText = weatherLines.join("\n"); // ~7.6 KB ASCII (> 4000 maxText)
+    st.tabs[0].url = "https://example.com/weather";
+    st.page = makePage([...els, hiddenAd], { url: "https://example.com/weather", bodyText: fullWeatherText });
+    const adPage = makePage([el("button", { innerText: "hidden-ad", box: [0, 0, 10, 10] })], {
+      url: `https://ads.example.com/widget/app?payload=${"z".repeat(4000)}`,
+      bodyText: "hidden ad text",
+    });
+    nestFrame(st.page, hiddenAd, adPage);
+    st.subFrames = [{ frameId: 31, page: adPage }];
+
+    const T = loadSw(st);
+    await T.tab_use({ takeover: true, tabId: 1 }, "s-weather");
+
+    const act = await T.click({ selector: "#w-btn-0", force: true, snapshot: "compact" }, "s-weather");
+    const snap = act.snapshot;
+    const snapBytes = Buffer.byteLength(JSON.stringify(snap), "utf8");
+    const totalBytes = Buffer.byteLength(JSON.stringify(act), "utf8");
+    check(
+      "密集英文页 + 超长隐藏帧：snapBytes <= 8500 且 totalBytes < 9500，隐藏帧已省略",
+      snapBytes <= 8500 && totalBytes < 9500 && !snap.frames,
+      JSON.stringify({ snapBytes, totalBytes, frames: snap.frames })
+    );
+    check(
+      "双桶均衡：正文不再被压扁到 200 字符（实得 >> 1500 字符）且元素表保留合理数量",
+      snap.text.length >= 2000 && snap.elementsCompact.length >= 30 && snap.elementsCompact.length <= 120,
+      JSON.stringify({ textLen: snap.text.length, els: snap.elementsCompact.length })
+    );
+    check(
+      "边界感知裁剪：不截在单词中间（例如不出现残缺的 Wind: N km）且与原文前缀完全一致",
+      !/Wind:\s+\d+\s+km$/.test(snap.text) &&
+        fullWeatherText.startsWith(snap.text) &&
+        (fullWeatherText[snap.text.length] === "\n" || /\s/.test(fullWeatherText[snap.text.length] || "")),
+      JSON.stringify({ tail: snap.text.slice(-50), nextChar: fullWeatherText[snap.text.length] })
+    );
+    check(
+      "nextTextOffset 无损续读：chunk1 + read_page(textOffset=nextTextOffset) === fullText",
+      snap.nextTextOffset === snap.text.length &&
+        (await T.read_page({ maxElements: 0, maxText: 20000, textOffset: snap.nextTextOffset }, "s-weather")).text ===
+          fullWeatherText.slice(snap.text.length),
+      JSON.stringify({ nextTextOffset: snap.nextTextOffset, textLen: snap.text.length })
+    );
+    check(
+      "truncatedHint 准确反映裁剪后的实际元素数 / 总数（而非过期上限）",
+      typeof snap.truncatedHint === "string" &&
+        snap.truncatedHint.includes(`${snap.elementsCompact.length}/${snap.elementsTotal}`),
+      snap.truncatedHint
+    );
+  }
+
+  // 3. 边界感知裁剪细节：单行无换行时的单词边界（Wind: 6 km/h 不截成 Wind: 6 km）、\r\n 不拆对、中文标点、代理对安全
+  {
+    const st = freshState();
+    const els = Array.from({ length: 130 }, (_, i) =>
+      el("a", {
+        id: `b-${i}`,
+        href: `https://example.com/item/${i}`,
+        innerText: `Action item number ${i} label`,
+        box: [10, 20 + i * 20, 200, 18],
+      })
+    );
+    // 单行长英文，结尾区故意放重复的 "Wind: 6 km/h " 令牌，确保无论预算落点在哪都不会截出 "km"
+    const singleLine = "Sunny 22C " + "Wind: 6 km/h Humidity: 55% ".repeat(145);
+    st.tabs[0].url = "https://example.com/single-line";
+    st.page = makePage(els, { url: "https://example.com/single-line", bodyText: singleLine });
+    const T = loadSw(st);
+    await T.tab_use({ takeover: true, tabId: 1 }, "s-word");
+    const r = await T.click({ selector: "#b-0", force: true, snapshot: "compact" }, "s-word");
+    const s = r.snapshot;
+    const nextCh = singleLine[s.text.length] || "";
+    const prevCh = s.text[s.text.length - 1] || "";
+    check(
+      "无换行单行英文按空白词边界裁剪（不把 km/h 截成 km，且无损续读）",
+      s.text.length > 1500 &&
+        !/\bkm$/.test(s.text) &&
+        (/\s/.test(nextCh) || /\s/.test(prevCh)) &&
+        s.nextTextOffset === s.text.length &&
+        singleLine.startsWith(s.text),
+      JSON.stringify({ len: s.text.length, tail: s.text.slice(-30), nextCh })
+    );
+
+    // 含 \r\n 的多行文本不拆分 \r\n
+    const stCrlf = freshState();
+    const crlfBody = Array.from({ length: 120 }, (_, i) => `Row ${i} detail text with metrics ${i * 3}%`).join("\r\n");
+    stCrlf.tabs[0].url = "https://example.com/crlf";
+    stCrlf.page = makePage(els, { url: "https://example.com/crlf", bodyText: crlfBody });
+    const TCrlf = loadSw(stCrlf);
+    await TCrlf.tab_use({ takeover: true, tabId: 1 }, "s-crlf");
+    const rCrlf = await TCrlf.click({ selector: "#b-0", force: true, snapshot: "compact" }, "s-crlf");
+    const sCrlf = rCrlf.snapshot;
+    check(
+      "CRLF 多行文本裁剪不拆断 \\r\\n（且拼接后 100% 还原）",
+      !(sCrlf.text.endsWith("\r") && crlfBody[sCrlf.text.length] === "\n") &&
+        sCrlf.nextTextOffset === sCrlf.text.length &&
+        crlfBody.startsWith(sCrlf.text),
+      JSON.stringify({ tail: sCrlf.text.slice(-10), next: crlfBody.slice(sCrlf.text.length, sCrlf.text.length + 10) })
+    );
+
+    // 含 CJK 句读与 emoji 代理对的长中文文本不拆代理对且优先落在中国标点后
+    const stCjkBound = freshState();
+    const cjkBody = "这是一段用于验证中文标点边界裁剪的完整语句，确保不会截断在词句中间😀。".repeat(80);
+    stCjkBound.tabs[0].url = "https://example.com/cjk-bound";
+    stCjkBound.page = makePage(els, { url: "https://example.com/cjk-bound", bodyText: cjkBody });
+    const TCjkBound = loadSw(stCjkBound);
+    await TCjkBound.tab_use({ takeover: true, tabId: 1 }, "s-cjk-bound");
+    const rCjk = await TCjkBound.click({ selector: "#b-0", force: true, snapshot: "compact" }, "s-cjk-bound");
+    const sCjk = rCjk.snapshot;
+    const lastCode = sCjk.text.charCodeAt(sCjk.text.length - 1);
+    check(
+      "中文长正文裁剪落在标点后且不产生孤立高代理码元",
+      Buffer.byteLength(JSON.stringify(sCjk), "utf8") <= 8500 &&
+        sCjk.text.length > 500 &&
+        /[。！？；，、）】》」』]$/.test(sCjk.text) &&
+        !(lastCode >= 0xd800 && lastCode <= 0xdbff) &&
+        sCjk.nextTextOffset === sCjk.text.length &&
+        cjkBody.startsWith(sCjk.text),
+      JSON.stringify({ len: sCjk.text.length, tail: sCjk.text.slice(-15) })
+    );
+  }
+
+  // 4. 可见 iframe 附加正文溢出时不产生伪造的 nextTextOffset >= topTotal
+  {
+    const st = freshState();
+    const els = Array.from({ length: 120 }, (_, i) =>
+      el("a", {
+        id: `if-el-${i}`,
+        href: `https://example.com/orders/${i}`,
+        innerText: `Order action button ${i}`,
+        box: [10, 20 + i * 20, 200, 18],
+      })
+    );
+    const visIframe = el("iframe", { id: "vis-f", src: "https://example.com/sub", box: [10, 300, 400, 200] });
+    const topBody = "Short top page summary text that fits completely."; // 49 chars
+    const frameBody = "Visible iframe long report line with data entries.\n".repeat(70); // ~3570 chars
+    st.tabs[0].url = "https://example.com/with-vis-frame";
+    st.page = makePage([...els, visIframe], { url: "https://example.com/with-vis-frame", bodyText: topBody });
+    const child = makePage([el("button", { innerText: "帧按钮", box: [5, 5, 60, 20] })], {
+      url: "https://example.com/sub",
+      bodyText: frameBody,
+    });
+    nestFrame(st.page, visIframe, child);
+    st.subFrames = [{ frameId: 41, page: child }];
+
+    const T = loadSw(st);
+    await T.tab_use({ takeover: true, tabId: 1 }, "s-vis-overflow");
+    const r = await T.click({ selector: "#if-el-0", force: true, snapshot: "compact" }, "s-vis-overflow");
+    const s = r.snapshot;
+    check(
+      "可见 iframe 附加正文超预算时先丢弃 iframe 正文、保留完整顶层正文，且不生成伪造的 nextTextOffset >= topTotal",
+      Buffer.byteLength(JSON.stringify(s), "utf8") <= 8500 &&
+        s.text === topBody &&
+        s.textTruncated === true &&
+        s.nextTextOffset === undefined &&
+        /iframe/.test(s.textHint || "") &&
+        Array.isArray(s.frames) &&
+        s.frames.some((f) => f.frame === "f41" && f.url === "https://example.com/sub"),
+      JSON.stringify({
+        bytes: Buffer.byteLength(JSON.stringify(s), "utf8"),
+        textLen: s.text?.length,
+        textTotal: s.textTotal,
+        nextTextOffset: s.nextTextOffset,
+        textHint: s.textHint,
+        frames: s.frames,
+      })
+    );
+  }
+
+  // 5. 工作保守余量互借 + 精简提示词无静态教程尾巴 + activeDialog.container 保留
+  {
+    // 5a: 少量元素 + 大正文 -> 正文吸收未用元素配额（超过 3500 B）
+    const stFewEl = freshState();
+    const fewEls = [
+      el("button", { id: "only-btn", innerText: "提交", box: [10, 10, 80, 30] }),
+      el("a", { id: "only-lnk", href: "https://example.com/next", innerText: "下一页", box: [100, 10, 80, 30] }),
+    ];
+    const bigCjkText = "这里是海量中文长正文段落，用于验证元素极少时正文可以吸收未使用的元素预算。".repeat(120); // ~12KB UTF-8 at 4000 chars
+    stFewEl.tabs[0].url = "https://example.com/article";
+    stFewEl.page = makePage(fewEls, { url: "https://example.com/article", bodyText: bigCjkText });
+    const TFew = loadSw(stFewEl);
+    await TFew.tab_use({ takeover: true, tabId: 1 }, "s-few-el");
+    const rFew = await TFew.click({ selector: "#only-btn", force: true, snapshot: "compact" }, "s-few-el");
+    const textBytesFew = Buffer.byteLength(JSON.stringify(rFew.snapshot.text), "utf8");
+    check(
+      "工作保守分配：元素极少时正文吃下余量预算（> 5000 B）且总包仍 <= 8500 B",
+      Buffer.byteLength(JSON.stringify(rFew.snapshot), "utf8") <= 8500 &&
+        textBytesFew > 5000 &&
+        rFew.snapshot.elementsCompact.length === 2,
+      JSON.stringify({ total: Buffer.byteLength(JSON.stringify(rFew.snapshot), "utf8"), textBytesFew, els: rFew.snapshot.elementsCompact.length })
+    );
+
+    // 5b: textHint 不再带静态教程尾巴（maxText:0 / maxElements:0 废话）
+    const stHint = freshState();
+    const modal = el("div", {
+      id: "dlg-box",
+      role: "dialog",
+      attrs: { "aria-modal": "true" },
+      innerText: "确认弹窗",
+      box: [100, 100, 400, 300],
+      children: [el("button", { innerText: "确定", box: [120, 120, 80, 30] })],
+    });
+    const bgBtns = Array.from({ length: 140 }, (_, i) =>
+      el("button", { id: `bg-${i}`, innerText: `背景按钮 ${i}`, box: [0, i * 20, 80, 18] })
+    );
+    stHint.page = makePage([...bgBtns, modal], { url: "https://example.com/dlg", bodyText: "正文内容".repeat(500) });
+    const THint = loadSw(stHint);
+    await THint.tab_use({ takeover: true, tabId: 1 }, "s-hint");
+    const rp = await THint.read_page({ maxElements: 10, maxText: 100 }, "s-hint");
+    check(
+      "截断 textHint 精简且不再包含静态教程尾巴，同时保留 textOffset 设成 N",
+      /textOffset 设成 100/.test(rp.textHint || "") &&
+        !/只要元素表不要正文就传 maxText:0/.test(rp.textHint || "") &&
+        (rp.textHint || "").length < 120,
+      rp.textHint
+    );
+    check(
+      "截断 truncatedHint 精简为单行且保留总数、返回数、maxElements、container 与 activeDialog.container",
+      rp.elementsTotal === 142 &&
+        /142/.test(rp.truncatedHint || "") &&
+        /10/.test(rp.truncatedHint || "") &&
+        /maxElements/.test(rp.truncatedHint || "") &&
+        /container:"#dlg-box"/.test(rp.truncatedHint || "") &&
+        (rp.truncatedHint || "").length < 150,
+      rp.truncatedHint
+    );
+    const compactDlg = await THint.click({ selector: "#bg-0", force: true, snapshot: "compact" }, "s-hint");
+    check(
+      "紧凑快照裁剪元素后 truncatedHint 仍保留实际元素数/总数与 activeDialog.container",
+      Buffer.byteLength(JSON.stringify(compactDlg.snapshot), "utf8") <= 8500 &&
+        typeof compactDlg.snapshot?.truncatedHint === "string" &&
+        compactDlg.snapshot.truncatedHint.includes(`${compactDlg.snapshot.elementsCompact.length}/${compactDlg.snapshot.elementsTotal}`) &&
+        /container:"#dlg-box"/.test(compactDlg.snapshot.truncatedHint),
+      compactDlg.snapshot?.truncatedHint
+    );
+
+    // 5c: Step 4 在 minChars=200 边界遇代理对且开销极紧时，不产生伪造 nextTextOffset === topTotal 且 <= 8500 B
+    const stSurr = freshState();
+    const surrEls = Array.from({ length: 12 }, (_, i) =>
+      el("button", { id: `surr-${i}`, innerText: `Btn ${i}`, box: [10, 20 + i * 20, 80, 18] })
+    );
+    const surrBody = "a".repeat(199) + "😀"; // length 201, high surrogate at index 199
+    stSurr.tabs[0].url = "https://example.com/surr";
+    stSurr.page = makePage(surrEls, {
+      url: "https://example.com/surr",
+      title: "T".repeat(7850),
+      bodyText: surrBody,
+    });
+    const TSurr = loadSw(stSurr);
+    await TSurr.tab_use({ takeover: true, tabId: 1 }, "s-surr");
+    const rSurr = await TSurr.click({ selector: "#surr-0", force: true, snapshot: "compact" }, "s-surr");
+    const sSurr = rSurr.snapshot;
+    const surrBytes = Buffer.byteLength(JSON.stringify(sSurr), "utf8");
+    const surrHintMatches =
+      sSurr.text.length === surrBody.length
+        ? sSurr.nextTextOffset === undefined && sSurr.textHint === undefined && sSurr.textTruncated === false
+        : sSurr.nextTextOffset === sSurr.text.length &&
+          sSurr.nextTextOffset < sSurr.textTotal &&
+          new RegExp(`返回 ${sSurr.text.length} 字符`).test(sSurr.textHint || "");
+    check(
+      "Step 4/5 回归：minChars=200 处代理对 + 极端开销时 <= 8500 B 且绝不出现 nextTextOffset === topTotal 或失实 textHint",
+      surrBytes <= 8500 && surrHintMatches,
+      JSON.stringify({
+        surrBytes,
+        textLen: sSurr.text.length,
+        textTotal: sSurr.textTotal,
+        textTruncated: sSurr.textTruncated,
+        nextTextOffset: sSurr.nextTextOffset,
+        textHint: sSurr.textHint,
+      })
+    );
+
+    // 5d: Step 5b 极端开销 + 可见 iframe 正文被丢弃后，仍 <= 8500 B 且 textHint 与实际 snap.text.length 严格一致
+    const stTightIf = freshState();
+    const tightBtn = el("button", { id: "tight-btn", innerText: "点我", box: [10, 10, 60, 20] });
+    const tightIframe = el("iframe", { id: "tight-if", src: "https://example.com/sub-tight", box: [10, 50, 300, 150] });
+    const tightTopBody = "Short top page summary text that fits completely."; // 49 chars
+    const tightFrameBody = "Visible iframe payload line.\n".repeat(40);
+    stTightIf.tabs[0].url = "https://example.com/tight-if";
+    stTightIf.page = makePage([tightBtn, tightIframe], {
+      url: "https://example.com/tight-if",
+      title: "X".repeat(7830),
+      bodyText: tightTopBody,
+    });
+    const tightChild = makePage([el("button", { innerText: "子按钮", box: [5, 5, 50, 20] })], {
+      url: "https://example.com/sub-tight",
+      bodyText: tightFrameBody,
+    });
+    nestFrame(stTightIf.page, tightIframe, tightChild);
+    stTightIf.subFrames = [{ frameId: 52, page: tightChild }];
+    const TTight = loadSw(stTightIf);
+    await TTight.tab_use({ takeover: true, tabId: 1 }, "s-tight-if");
+    const rTight = await TTight.click({ selector: "#tight-btn", force: true, snapshot: "compact" }, "s-tight-if");
+    const sTight = rTight.snapshot;
+    const tightBytes = Buffer.byteLength(JSON.stringify(sTight), "utf8");
+    const tightTruthful =
+      sTight.text.length === tightTopBody.length
+        ? sTight.nextTextOffset === undefined && /已给全/.test(sTight.textHint || "") && !/textOffset/.test(sTight.textHint || "")
+        : sTight.nextTextOffset === sTight.text.length &&
+          sTight.nextTextOffset < sTight.textTotal &&
+          new RegExp(`返回 ${sTight.text.length} 字符`).test(sTight.textHint || "");
+    check(
+      "Step 5b 回归：极端开销 + 丢弃 iframe 正文时 <= 8500 B 且 textHint 如实反映最终长度（不残留二分试探旧文案）",
+      tightBytes <= 8500 && tightTruthful,
+      JSON.stringify({
+        tightBytes,
+        textLen: sTight.text.length,
+        textTotal: sTight.textTotal,
+        nextTextOffset: sTight.nextTextOffset,
+        textHint: sTight.textHint,
+      })
+    );
+  }
+}
+
+console.log("\n\x1b[1m通用 Agent 身份扩展状态、标签组回退、identity-only set_label 与 otherSessions 增强\x1b[0m");
+{
+  const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+
+  // 1) noteAgent & agentLedgerShape 持久化 gitRepo / gitBranch / gitWorktree / workspacePath / surface: ide|web / sources
+  {
+    const st = freshState();
+    loadSw(st);
+    const fullAgent = {
+      name: "cursor-mcp-client",
+      title: "Cursor",
+      version: "0.48.2",
+      brand: "Cursor",
+      surface: "ide",
+      workspace: "agent-a2edbaa72",
+      workspaceKind: "git",
+      workspacePath: "/workspace/repos/stagefinch/.claude/worktrees/agent-a2edbaa72",
+      gitRepo: "stagefinch",
+      gitBranch: "feat/identity",
+      gitWorktree: "agent-a2edbaa72",
+      session: "修 worktree 解析",
+      task: "实现 SW 状态",
+      taskType: "ext-ui",
+      sources: { brand: "normalized", surface: "clientInfo", workspace: "roots", session: "selfReport" },
+    };
+    st.hostPort.onMessage._fire({
+      id: "id-1",
+      type: "call",
+      tool: "new_tab",
+      args: { url: "https://a.example.com", label: "查工作树" },
+      session: "sIde",
+      agent: fullAgent,
+    });
+    await tick();
+
+    // web surface + 仅旧版字段子集的向后兼容客户端
+    st.hostPort.onMessage._fire({
+      id: "id-2",
+      type: "call",
+      tool: "new_tab",
+      args: { url: "https://b.example.com", label: "网页端任务" },
+      session: "sWeb",
+      agent: { name: "chatgpt-web", brand: "ChatGPT", surface: "web", workspace: "notes", workspaceKind: "dir" },
+    });
+    await tick();
+    st.hostPort.onMessage._fire({
+      id: "id-3",
+      type: "call",
+      tool: "new_tab",
+      args: { url: "https://c.example.com", label: "旧版客户端" },
+      session: "sLegacy",
+      agent: { name: "legacy-bot", title: "Legacy Bot", version: "0.1.0" },
+    });
+    await tick();
+
+    let pop = null;
+    st.chrome.runtime.onMessage._fire({ type: "popup-status" }, {}, (x) => (pop = x));
+    await tick();
+    const by = Object.fromEntries((pop?.sessions || []).map((x) => [x.session, x]));
+    check(
+      "popup-status 透出完整规范身份字段（brand/rawName/surface:ide/gitRepo/gitBranch/gitWorktree/workspacePath/sources）",
+      by.sIde?.agentBrand === "Cursor" &&
+        by.sIde?.agentRawName === "cursor-mcp-client" &&
+        by.sIde?.agentVersion === "0.48.2" &&
+        by.sIde?.agentSurface === "ide" &&
+        by.sIde?.agentWorkspacePath === "/workspace/repos/stagefinch/.claude/worktrees/agent-a2edbaa72" &&
+        by.sIde?.agentGitRepo === "stagefinch" &&
+        by.sIde?.agentGitBranch === "feat/identity" &&
+        by.sIde?.agentGitWorktree === "agent-a2edbaa72" &&
+        by.sIde?.agentSession === "修 worktree 解析" &&
+        by.sIde?.agentTask === "实现 SW 状态" &&
+        by.sIde?.agentTaskType === "ext-ui" &&
+        by.sIde?.agentSources?.workspace === "roots",
+      JSON.stringify(by.sIde)
+    );
+    check(
+      "noteAgent 接受 surface:'web' 且向后兼容仅发旧字段的 MCP server",
+      by.sWeb?.agentSurface === "web" &&
+        by.sWeb?.agentBrand === "ChatGPT" &&
+        by.sLegacy?.agent === "Legacy Bot" &&
+        by.sLegacy?.agentBrand === "Legacy Bot" &&
+        by.sLegacy?.agentRawName === "legacy-bot" &&
+        by.sLegacy?.agentGitRepo === null &&
+        by.sLegacy?.agentGitBranch === null &&
+        by.sLegacy?.agentWorkspacePath === null,
+      JSON.stringify({ sWeb: by.sWeb, sLegacy: by.sLegacy })
+    );
+
+    // 回归（#22）：仅带 gitBranch 或仅带 surface 的 agent-update 帧不能被 noteAgent 静默丢弃
+    st.hostPort.onMessage._fire({
+      id: "id-br0",
+      type: "call",
+      tool: "new_tab",
+      args: { url: "https://d.example.com", label: "仅分支" },
+      session: "sBranchOnly",
+    });
+    st.hostPort.onMessage._fire({
+      id: "id-sf0",
+      type: "call",
+      tool: "new_tab",
+      args: { url: "https://e.example.com", label: "仅形态" },
+      session: "sSurfaceOnly",
+    });
+    await tick();
+    st.hostPort.onMessage._fire({ type: "agent-update", session: "sBranchOnly", agent: { gitBranch: "feat/x" } });
+    st.hostPort.onMessage._fire({ type: "agent-update", session: "sSurfaceOnly", agent: { surface: "ide" } });
+    await tick();
+    let popOnly = null;
+    st.chrome.runtime.onMessage._fire({ type: "popup-status" }, {}, (x) => (popOnly = x));
+    await tick();
+    const byOnly = Object.fromEntries((popOnly?.sessions || []).map((x) => [x.session, x]));
+    check(
+      "noteAgent 回归：仅含 gitBranch 或仅含 surface 的 agent-update 帧被完整保留并透出至 popup-status",
+      byOnly.sBranchOnly?.agentGitBranch === "feat/x" && byOnly.sSurfaceOnly?.agentSurface === "ide",
+      JSON.stringify({ sBranchOnly: byOnly.sBranchOnly, sSurfaceOnly: byOnly.sSurfaceOnly })
+    );
+
+    // 检查 agentLedgerShape 落盘完整性 + orphanGroups 透传扩展字段
+    const gidIde = st.groups.find((g) => g.title === "查工作树")?.id;
+    const ledAg = st.localStorage[`aic-our-group-${gidIde}`]?.ag;
+    check(
+      "agentLedgerShape 持久化 gitRepo / gitBranch / gitWorktree / workspacePath / surface:'ide' / name / sources",
+      ledAg?.brand === "Cursor" &&
+        ledAg?.name === "cursor-mcp-client" &&
+        ledAg?.surface === "ide" &&
+        ledAg?.workspacePath === fullAgent.workspacePath &&
+        ledAg?.gitRepo === "stagefinch" &&
+        ledAg?.gitBranch === "feat/identity" &&
+        ledAg?.gitWorktree === "agent-a2edbaa72" &&
+        ledAg?.sources?.brand === "normalized",
+      JSON.stringify(ledAg)
+    );
+
+    // 清空 storage.session 并过期认回窗口，触发 orphanGroups（ungroup 抛错以暴露给弹窗）
+    st.storage = {};
+    st.localStorage[`aic-our-group-${gidIde}`].t = Date.now() - 60 * 60 * 1000;
+    const chrome0 = makeChrome(st);
+    chrome0.tabs.ungroup = async () => { throw new Error("ungroup failed"); };
+    loadSw(st, chrome0);
+    await tick();
+    let orphPop = null;
+    st.chrome.runtime.onMessage._fire({ type: "popup-status" }, {}, (x) => (orphPop = x));
+    await tick();
+    const oIde = (orphPop?.orphans || []).find((o) => o.groupId === gidIde);
+    check(
+      "orphanGroups 透传 agentWorkspacePath / agentGitRepo / agentGitBranch / agentGitWorktree / agentRawName / agentSources",
+      oIde?.agentBrand === "Cursor" &&
+        oIde?.agentRawName === "cursor-mcp-client" &&
+        oIde?.agentSurface === "ide" &&
+        oIde?.agentWorkspacePath === fullAgent.workspacePath &&
+        oIde?.agentGitRepo === "stagefinch" &&
+        oIde?.agentGitBranch === "feat/identity" &&
+        oIde?.agentGitWorktree === "agent-a2edbaa72" &&
+        oIde?.agentSources?.workspace === "roots",
+      JSON.stringify(oIde)
+    );
+  }
+
+  // 2) groupTitle 回退链（label -> session -> brand -> GROUP_TITLE）+ agent-update 无 label 时刷新组标题
+  {
+    const st = freshState();
+    loadSw(st);
+    const titleOfSid = (idx) => st.groups[idx]?.title;
+
+    // 2a: 无 label、有 session → 用 session
+    st.hostPort.onMessage._fire({
+      id: "gt-1",
+      type: "call",
+      tool: "new_tab",
+      args: { url: "https://a.example.com" },
+      session: "s-sess",
+      agent: { brand: "Gemini App", session: "杭州天气查询" },
+    });
+    await tick();
+    check("groupTitle 回退：无 label 时回退到 agent.session", titleOfSid(0) === "杭州天气查询", JSON.stringify(st.groups));
+
+    // 2b: 无 label、无 session、有 brand → 用 brand
+    st.hostPort.onMessage._fire({
+      id: "gt-2",
+      type: "call",
+      tool: "new_tab",
+      args: { url: "https://b.example.com" },
+      session: "s-brand",
+      agent: { brand: "Gemini App" },
+    });
+    await tick();
+    check("groupTitle 回退：无 label 且无 session 时回退到 agent.brand", titleOfSid(1) === "Gemini App", JSON.stringify(st.groups));
+
+    // 2c: 随后 agent-update 带来 session 标题，无显式 label 时组标题自动刷新为 session
+    st.hostPort.onMessage._fire({
+      type: "agent-update",
+      session: "s-brand",
+      agent: { brand: "Gemini App", session: "查机票" },
+    });
+    await tick();
+    check("agent-update 补齐 session 后，无显式 label 的组标题自动刷新为 session", titleOfSid(1) === "查机票", JSON.stringify(st.groups));
+
+    // 2d: label 优先级最高（且遵守 4 字自适应预算：第 3 组出现后全部降档为 4 字）
+    st.hostPort.onMessage._fire({
+      id: "gt-3",
+      type: "call",
+      tool: "new_tab",
+      args: { url: "https://c.example.com", label: "显式任务标题超长" },
+      session: "s-lbl",
+      agent: { brand: "Claude Code", session: "不应盖过显式任务名" },
+    });
+    await tick();
+    check(
+      "groupTitle 优先级 label > session > brand，且保留 4 字自适应预算",
+      titleOfSid(2) === "显式任务…" && titleOfSid(0) === "杭州天气…" && titleOfSid(1) === "查机票",
+      JSON.stringify(st.groups)
+    );
+
+    // 2e: 全空时回退到 GROUP_TITLE ("Agent")
+    const stDef = freshState();
+    const TDef = loadSw(stDef);
+    await TDef.new_tab({ url: "https://d.example.com" }, "s-default");
+    check("groupTitle 回退：全空时回退到默认 Agent", stDef.groups[0]?.title === "Agent", JSON.stringify(stDef.groups));
+  }
+
+  // 3) identity-only set_label（不传 label 时保留既有 s.label、不覆写为空串、刷新组标题与账本）
+  {
+    const st = freshState();
+    const T = loadSw(st);
+    await T.new_tab({ url: "https://a.example.com", label: "原任务名" }, "sKeep");
+
+    const r1 = await T.set_label({}, "sKeep");
+    check("identity-only set_label（省略 label）不报错且保留既有 s.label", r1.label === "原任务名", JSON.stringify(r1));
+
+    const r2 = await T.set_label({ label: "" }, "sKeep");
+    check("set_label({ label: '' }) 不把既有 s.label 覆盖为空串", r2.label === "原任务名", JSON.stringify(r2));
+
+    // 通过 call 帧做 identity-only set_label：更新 agent 并同步到组标题（无既有 label 时）
+    st.hostPort.onMessage._fire({
+      id: "sl-1",
+      type: "call",
+      tool: "new_tab",
+      args: { url: "https://b.example.com" },
+      session: "sNoLbl",
+      agent: { brand: "Gemini App" },
+    });
+    await tick();
+    st.hostPort.onMessage._fire({
+      id: "sl-2",
+      type: "call",
+      tool: "set_label",
+      args: {},
+      session: "sNoLbl",
+      agent: { brand: "Gemini App", session: "杭州天气", gitRepo: "stagefinch", gitBranch: "main" },
+    });
+    await tick();
+    const gNoLbl = st.groups.find((g) => g.title === "杭州天气");
+    check(
+      "无既有 label 时 identity-only set_label 刷新组标题为新 session 且写入账本",
+      !!gNoLbl && st.localStorage[`aic-our-group-${gNoLbl.id}`]?.ag?.gitBranch === "main",
+      JSON.stringify({ groups: st.groups, ledger: gNoLbl ? st.localStorage[`aic-our-group-${gNoLbl.id}`] : null })
+    );
+  }
+
+  // 4) browser_status otherSessions[] 增强 client 与 sessionTitle（兼容无 agent 会话）
+  {
+    const st = freshState();
+    const T = loadSw(st);
+    st.hostPort.onMessage._fire({
+      id: "os-1",
+      type: "call",
+      tool: "new_tab",
+      args: { url: "https://a.example.com", label: "任务甲" },
+      session: "sPeer1",
+      agent: { brand: "Gemini App", name: "gemini-stagefinch-0e9bc4-client", session: "杭州天气查询" },
+    });
+    await tick();
+    await T.new_tab({ url: "https://b.example.com", label: "任务乙" }, "sPeer2"); // 无 agent
+    const stMe = await T.status({}, "sSelf");
+    const p1 = stMe.otherSessions.find((o) => o.session === "sPeer1");
+    const p2 = stMe.otherSessions.find((o) => o.session === "sPeer2");
+    check(
+      "browser_status otherSessions[] 携带 client 与 sessionTitle，且不影响既有字段与无 agent 会话",
+      p1?.client === "Gemini App" &&
+        p1?.sessionTitle === "杭州天气查询" &&
+        p1?.label === "任务甲" &&
+        Array.isArray(p1?.tabIds) &&
+        p1.tabIds.length === 1 &&
+        p2?.label === "任务乙" &&
+        !("client" in p2) &&
+        !("sessionTitle" in p2),
+      JSON.stringify(stMe.otherSessions)
+    );
   }
 }
 

@@ -64,10 +64,25 @@ Chrome 会在关闭窗口时自动永久保存尚未解散的标签组到书签�
 2. **孤儿组自动解散**：无活会话对应的遗留组在 SW 冷启动、打开弹窗及周期 alarm 时自动 `tabs.ungroup` 解散分组（保留页面不关），防止窗口关闭时产生永久保存组。
 3. **默认 `close_all` 按任务收窄（`extension/sw/tools-tabs.js`）**：共用同一 MCP 进程的桌面客户端会让多轮对话落入同一 `sid`。每张页在 `holdTab()` 时钉死开页瞬间的 `openedAs` 任务名；`browser_close_all` 默认 `scope: "task"`，清单混杂多个任务名时不猜测、不误关，直接返回按任务名分组的清单供调用方显式指定。
 
-### 2.4 客户端锚定 `SESSION_ID` 与四段身份取证
+### 2.4 客户端锚定 `SESSION_ID` 与四层通用身份架构
 
-- **锚定真实客户端（`mcp/session-id.mjs`）**：遍历父进程链时跳过仅负责拉起我们的启动器包装进程（同时保留带 `--mcp-config` 的引擎进程），支持同客户端多对话多槽位，以及客户端重启后基于无 PID 指纹（工作区 + 品牌 + 形态，24 小时内且原占用者已退出）继承旧 `SESSION_ID`。
-- **四段身份（`mcp/agent-identity.mjs`、`mcp/proc-win.mjs`）**：按「品牌 · 形态 · 工作区 · 会话名」四段展示。严格遵循「**协议级 `params._meta` 优先，本机确定性取证兜底，绝不写硬编码猜测映射表**」——宁可留空也不显示错误身份。
+- **最高工程铁律（Iron Law #0 — 代码零自然语言语义）**：身份解析全链路 **100% 确定性**，严禁使用正则、关键词词表或启发式猜测自然语言意图/语义；每一层仅依赖协议显式声明、封闭精确字典、结构化协议信封格式或操作系统/文件系统确定性元数据，宁可留空也不展示错误身份。
+- **锚定真实客户端（`mcp/session-id.mjs`）**：遍历父进程链时跳过仅负责拉起我们的启动器包装进程（`maxHops = 5`，兼容多跳 macOS 应用启动 helper 链，同时保留带 `--mcp-config` 的引擎进程），支持同客户端多对话多槽位，以及客户端重启后基于无 PID 指纹（工作区 + 品牌 + 形态，24 小时内且原占用者已退出）继承旧 `SESSION_ID`。
+- **四层通用身份解析瀑布（`mcp/agent-identity.mjs`、`mcp/server.mjs`、`mcp/bridge-owner-peer.mjs`、`mcp/proc-win.mjs`）**：每个身份维度独立沿严格优先级解析，高优先级覆盖低优先级，不因单层缺失而丢失其他层的有效线索：
+
+| 层级 | 来源 | 机制与不变量 |
+|---|---|---|
+| **L1 显式 Agent 自报** | `browser_set_label` / `browser_new_tab` 可选参数 | 复用既有 `observe` 档 `browser_set_label`（放宽 `required: []`，支持可选 `session`/`workspace`/`branch`/`client`/`surface`）及入口 `browser_new_tab`（可选 `session`/`workspace`/`client`），**不新增第 39 个工具**（守住 38 工具与 23 KiB `PROSE_BUDGET`，兼容缓存旧工具 schema 的客户端）。Node 侧按 `sid` 维护 `selfReports` 增量合并；若 `workspace` 为本地绝对路径则自动触发零子进程 Git 详情解析并经 `agent-update` 推送扩展 |
+| **L2 启动器 Env / CLI 契约** | `STAGEFINCH_*` 环境变量与同名 CLI 旗标 | 支持 `STAGEFINCH_CLIENT_NAME`、`STAGEFINCH_CLIENT_SURFACE`（`app\|cli\|ide\|web`）、`STAGEFINCH_WORKSPACE`、`STAGEFINCH_GIT_BRANCH`、`STAGEFINCH_SESSION_TITLE`（静默兼容旧前缀 `AGENT_IN_CHROME_*`），以及优先级更高的 `--client-name`、`--client-surface`、`--workspace`、`--git-branch`、`--session-title`。`mcp-launcher.sh`/`.bat` 原样透传 `"$@"` / `%*`，无环境变量编辑框的 GUI 客户端也可通过 `args` 显式声明身份 |
+| **L3 MCP 协议信号** | `roots/list`、`clientInfo` 规范化、`_meta` | ① **MCP `roots/list`**（仅传统有状态握手模式，无状态 `2026-07-28` 不发送）：客户端声明 `capabilities.roots` 时，握手后异步非阻塞拉取（1500ms 超时），解析首个有效 `file://` URI 为工作区与 Git 详情，并在 `notifications/roots/list_changed` 时增量刷新推送 `agent-update`；② **`clientInfo` 规范化（`normalizeClientInfo`）**：基于封闭精确字典映射已知客户端 ID（如 `cursor-vscode`、`antigravity`、`gemini-cli`、`codex-mcp-client`、`dsh-mcp-client` 等，并对中间件/包装层剥离误导性版本号），并按结构化协议信封格式（如 `gemini-<id>-client` → `Gemini App` / `app`）兜底沙盒内无法读取进程树的 GUI 客户端；③ 保留协议级 `params._meta` 会话 ID 提取 |
+| **L4 本地 OS 与零子进程 Git 取证** | 进程树、`cwd`、`.git` 文件系统 | 进程树取证提取 `.app` / `Info.plist` 版本与 `cwd` 及本地客户端会话记录；`readWorkspaceDetails()` 纯 `fs.readFileSync`（**0 子进程**）识别 `.git` 目录与 `.git` 文件（`gitdir:`），沿 `commondir` 将 linked worktree 还原为主仓库名（`gitRepo`）与 worktree 名（`gitWorktree`），读取 `HEAD` 得到分支名（`gitBranch`）或 detached HEAD 短 SHA（`@<7hex>`），并过滤 `/`$HOME`/tmpdir/非 Git 隐藏目录等噪声路径 |
+
+- **字段级解析优先级**：
+  - 品牌：`L1 explicit` > `L2 env/cli` > `clientInfo.title` > `L4 进程链` > `L3 normalizeClientInfo` > `informativeName(clientInfo.name)`。
+  - 工作区：`L1 explicit` > `L2 env/cli` > `L3 MCP roots/list` > `L4 会话记录 cwd` > `L4 进程 cwd`。
+- **规范身份模型（Canonical Identity Model）**：
+  - 线协议 `call.agent` / `agent-update.agent` 完整保留既有字段并扩展为：`brand`、`name`（原始 `clientInfo.name`）、`title`、`version`、`surface`（`app|cli|ide|web|null`）、`workspace`、`workspaceKind`（`git|dir|null`）、`workspacePath`、`gitRepo`、`gitBranch`、`gitWorktree`、`session`、`task`、`taskType`、`sources`（`{ brand?, surface?, workspace?, session? }` 确定性来源枚举）。
+  - `browser_status.identity` 输出结构化身份快照（`clientDisplayName`、`clientRawId`、`surface`、`version`、`workspaceName`、`workspaceKind`、`workspacePath`、`gitRepo`、`gitBranch`、`gitWorktree`、`sessionTitle`、`taskLabel`、`subagentTask`、`sources`）；扩展组账本（`extension/sw/state.js` `agentLedgerShape`）持久化核心身份字段以跨 SW 与扩展重载保留归属上下文；弹窗卡片与标签组胶囊按「任务名 > 会话名 > 品牌」回退并自动去重相同的 `session`/`label` 与 `workspace`/`gitRepo`。
 - **桌面端连接器去重（`scripts/agents.mjs`）**：Claude Desktop 的本地连接器与 Claude Code 的 user scope 注册（`~/.claude.json`）同名；当 user scope 已注册时安装器自动摘除桌面端重复条目，避免抢占工具命名空间导致多会话串台。
 
 ### 2.5 多 Chrome 配置文件复用与边界限定（Multi-Profile Multiplexing）

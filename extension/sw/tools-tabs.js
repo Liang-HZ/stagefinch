@@ -1,6 +1,6 @@
 // 会话、标签页管理、标签组、Cookie 迁移与导航工具处理器
 
-import { DEFAULT_STATE, GROUP_TITLE, S, STATES, attached, capped, collectOpenHosts, countInflightActionNet, groupLedgerWrite, humanHold, isOurGroup, ledgerRead, nap, ourTabs, persist, sess, sessions, tabOwner, tabsOf, throwIfHeld, waitForLoad } from "./state.js";
+import { DEFAULT_STATE, GROUP_TITLE, S, STATES, agentLabel, attached, capped, collectOpenHosts, countInflightActionNet, groupLedgerWrite, humanHold, isOurGroup, ledgerRead, nap, ourTabs, persist, sess, sessions, tabOwner, tabsOf, throwIfHeld, waitForLoad } from "./state.js";
 import { agentGroupCount, anchorUrl, assertNavigable, cdpNavigate, createAgentTab, dropTab, groupInto, groupTitle, heldTabs, holdTab, inMyGroup, lastDocStatus, listTabs, releaseBookkeeping, releaseTab, requireTarget, setState, syncGroupTitle, ungroupIfEmptying, withTarget } from "./tabs-and-groups.js";
 import { armActionSettle, parseSnapshotMode, settleAfterAction, stopActionSettle } from "./dialogs-and-settle.js";
 import { RELOAD_WAIT_MS, attach, cdp, detach, inAllFramesImmediate, takeFocusLoss, wakeTab } from "./cdp-core.js";
@@ -265,7 +265,16 @@ const tabTools = {
         .filter(([k]) => k !== sid)
         .map(([k, v]) => {
           const ids = tabsOf(v).map((t) => t.tabId);
-          return { session: k, label: v.label, tabIds: ids, tabId: ids[0] ?? null };
+          const client = agentLabel(v.agent);
+          const sessionTitle = v.agent?.session || null;
+          return {
+            session: k,
+            label: v.label,
+            tabIds: ids,
+            tabId: ids[0] ?? null,
+            ...(client ? { client } : {}),
+            ...(sessionTitle ? { sessionTitle } : {}),
+          };
         })
         .filter((o) => o.tabIds.length > 0),
     };
@@ -434,7 +443,7 @@ const tabTools = {
       ...(group ? { groupId: s.groupId } : {}),
       label: s.label,
       sessionTabCount: held.length,
-      useTabId: "并行多页时后续操作须显式带 tabId: " + rec.tabId + "（持有 >1 页时漏传报错）",
+      ...(held.length > 1 ? { useTabId: `持有 ${held.length} 页，并行操作必带 tabId: ${rec.tabId}` } : {}),
     };
     return snapMode
       ? attachActionSnapshot(rec.tabId, sid, snapMode, baseOut, {
@@ -444,12 +453,13 @@ const tabTools = {
       : baseOut;
   },
 
-  /* 给本会话的标签组改名（任务名），组不存在则等下次开标签页时生效 */
+  /* 给本会话的标签组改名（任务名），或仅同步身份信息并刷新标签组标题 */
   async set_label({ label } = {}, sid) {
-    if (!label) throw new Error("需要 label");
     const s = sess(sid);
-    s.label = String(label).slice(0, 40);
-    // 账本上那份任务名也要跟着改：认回组时是拿它回填 label 的（组标题会被缩短，不能用）
+    if (label !== undefined && label !== null && String(label).trim() !== "") {
+      s.label = String(label).trim().slice(0, 40);
+    }
+    // 账本上那份任务名与身份也要跟着改：认回组时是拿它回填 label 与 agent 的
     if (s.groupId != null) groupLedgerWrite(s.groupId, s.agent, sid, s.label);
     await syncGroupTitle(s);
     return { session: sid, label: s.label, state: s.state, groupId: s.groupId };

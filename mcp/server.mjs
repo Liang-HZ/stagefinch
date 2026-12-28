@@ -25,10 +25,11 @@ import { resolveWritePath, saveToFile, saveShot, toContent } from "./file-guards
 import { createSecretGates } from "./secret-gates.mjs";
 import { WAIT_TIMEOUT_CAP_MS, createBatchTool } from "./batch.mjs";
 import { initToolRegistry } from "./tools-schema.mjs";
+import { readEnvIdentity, workspaceFromRoots, toStatusIdentity } from "./agent-identity.mjs";
 import { isZh } from "./i18n.mjs";
 
 const NAME = "stagefinch";
-const VERSION = "0.65.1";
+const VERSION = "0.66.0";
 /** 本进程起来的时刻。CDP 模式下工具层就在本进程里，它也是「工具层代码的加载时刻」 */
 const PROCESS_STARTED_AT = Date.now();
 
@@ -191,6 +192,46 @@ process.stdin.on("end", () => {
   setTimeout(() => process.exit(0), 150);
 });
 
+const CLI_IDENTITY_FLAG_MAP = {
+  "--client-name": "clientName",
+  "--client-surface": "clientSurface",
+  "--workspace": "workspace",
+  "--git-branch": "gitBranch",
+  "--session-title": "sessionTitle",
+};
+
+function parseCliIdentityFlags(argv = process.argv.slice(2)) {
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = String(argv[i] ?? "");
+    if (!arg.startsWith("--")) continue;
+    const eq = arg.indexOf("=");
+    if (eq > 0) {
+      const key = CLI_IDENTITY_FLAG_MAP[arg.slice(0, eq)];
+      if (key) flags[key] = arg.slice(eq + 1);
+      continue;
+    }
+    const key = CLI_IDENTITY_FLAG_MAP[arg];
+    if (key && i + 1 < argv.length) {
+      const next = String(argv[i + 1] ?? "");
+      if (!CLI_IDENTITY_FLAG_MAP[next.split("=")[0]]) {
+        flags[key] = next;
+        i++;
+      }
+    }
+  }
+  return flags;
+}
+
+const CLI_IDENTITY_FLAGS = parseCliIdentityFlags();
+const ENV_IDENTITY = (() => {
+  try {
+    return readEnvIdentity(process.env, CLI_IDENTITY_FLAGS);
+  } catch {
+    return null;
+  }
+})();
+
 // 后台查一次有没有新版，并按安全策略静默预装同主版本更新（见 update-notice.mjs / auto-update.mjs）
 const autoUpdater = createAutoUpdater({ current: VERSION });
 const updateNotice = createUpdateNotice({ current: VERSION, autoUpdater });
@@ -204,6 +245,7 @@ const bridge = createBridgeRuntime({
   cancelledError: CANCELLED_ERROR,
   onExtensionVersion: (v) => updateNotice.onExtensionVersion(v),
   getConfig: () => CONFIG,
+  envIdentity: ENV_IDENTITY,
 });
 const {
   CDP_MODE,
@@ -211,6 +253,8 @@ const {
   bridgeCounters,
   bridgeReady,
   noteRpcMeta,
+  noteSelfReport,
+  setRootsWorkspace,
   agentForFrame,
   probeIdentityLater,
   sidFor,
@@ -415,6 +459,43 @@ function pickFileField(data, field) {
   return undefined;
 }
 
+const SELF_REPORT_KEYS = ["session", "workspace", "branch", "client", "surface"];
+const VALID_SURFACES = new Set(["app", "cli", "ide", "web"]);
+
+function extractSelfReport(toolName, args) {
+  const patch = {};
+  let hasAny = false;
+  for (const key of SELF_REPORT_KEYS) {
+    const v = args[key];
+    if (v === undefined || v === null) continue;
+    if (typeof v !== "string") {
+      throw new Error(
+        isZh()
+          ? `${toolName} 的参数 ${key} 需要字符串，收到 ${JSON.stringify(v)}`
+          : `${toolName} parameter ${key} must be a string, got ${JSON.stringify(v)}`
+      );
+    }
+    const trimmed = v.trim();
+    if (!trimmed) continue;
+    if (key === "surface") {
+      const norm = trimmed.toLowerCase();
+      if (!VALID_SURFACES.has(norm)) {
+        throw new Error(
+          isZh()
+            ? `${toolName} 的参数 surface 只能是 app | cli | ide | web，收到 ${JSON.stringify(v)}`
+            : `${toolName} parameter surface must be one of app | cli | ide | web, got ${JSON.stringify(v)}`
+        );
+      }
+      patch.surface = norm;
+      hasAny = true;
+      continue;
+    }
+    patch[key] = trimmed;
+    hasAny = true;
+  }
+  return hasAny ? patch : null;
+}
+
 async function runTool(spec, rawArgsIn, ctx) {
   let rawArgs = normalizeToolArgs(spec.name, rawArgsIn);
   // 档位闸的第二道。tools/call 那条路在 handle() 里查过一次，batch 的步骤在 plan
@@ -424,6 +505,40 @@ async function runTool(spec, rawArgsIn, ctx) {
   // 的地方再确认一遍实际生效的值。凭据面上宁可多查一次。
   const tierDenied = revealDenied(spec.name, rawArgs);
   if (tierDenied) throw new Error(tierDenied);
+  // L1 显式身份自报拦截（browser_set_label / browser_new_tab）：
+  // 在工具实际过桥前先合并到本 sid 的自报记录、重算身份并推送 agent-update，
+  // 再剥离 Node 侧自报字段以免旧版扩展报未知参数；仅自报无 label 的 browser_set_label 直接返回成功。
+  if (spec.name === "browser_set_label" || spec.name === "browser_new_tab") {
+    if (rawArgs.label !== undefined && rawArgs.label !== null && typeof rawArgs.label !== "string") {
+      throw new Error(
+        isZh()
+          ? `${spec.name} 的参数 label 需要字符串，收到 ${JSON.stringify(rawArgs.label)}`
+          : `${spec.name} parameter label must be a string, got ${JSON.stringify(rawArgs.label)}`
+      );
+    }
+    const selfPatch = extractSelfReport(spec.name, rawArgs);
+    const hasLabel = typeof rawArgs.label === "string" && rawArgs.label.trim() !== "";
+    if (spec.name === "browser_set_label" && !hasLabel && !selfPatch) {
+      throw new Error(
+        isZh()
+          ? "browser_set_label 至少需要提供 label、session、workspace、branch、client、surface 之一"
+          : "browser_set_label requires at least one of: label, session, workspace, branch, client, surface"
+      );
+    }
+    if (selfPatch) {
+      noteSelfReport(ctx.sid, selfPatch, { profile: typeof rawArgs.profile === "string" ? rawArgs.profile : null });
+      ctx.agentInfo = agentForFrame(ctx.sid);
+      rawArgs = { ...rawArgs };
+      for (const k of SELF_REPORT_KEYS) delete rawArgs[k];
+    }
+    if (spec.name === "browser_set_label" && !hasLabel) {
+      return {
+        session: ctx.sid,
+        label: null,
+        identity: toStatusIdentity(ctx.agentInfo, { taskLabel: null }),
+      };
+    }
+  }
   // outFile 是 Node 这一侧的事，扩展不认识它；而且落盘要的是完整结果，
   // 分块/截断参数会和它打架，一并摘掉
   if (
@@ -594,6 +709,7 @@ const { TOOLS, BY_NAME, TOOL_ANNOTATIONS, INSTRUCTIONS, normalizeToolArgs, defus
   toolLayerBootedAt,
   updateNotice,
   getSessionId,
+  toStatusIdentity,
 });
 
 // ------------------------------------------------------------ 工具档位与裁剪
@@ -918,7 +1034,91 @@ function beginCall(key, toolName, meta) {
   };
 }
 
+/**
+ * 服务端发往客户端的 JSON-RPC 请求表（当前仅用于 legacy 握手模式的 roots/list）。
+ * 无状态 2026-07-28 模式下绝不发起 server->client 请求。
+ */
+const pendingClientRequests = new Map();
+let clientReqSeq = 0;
+const ROOTS_REQUEST_TIMEOUT_MS = 1500;
+const ROOTS_FALLBACK_DELAY_MS = 50;
+const ROOTS_CHANGE_DEBOUNCE_MS = 50;
+
+let legacyHandshake = false;
+let clientSupportsRoots = false;
+let initialRootsRequested = false;
+let rootsFallbackTimer = null;
+let rootsDebounceTimer = null;
+let rootsFetchInFlight = false;
+let rootsRefetchQueued = false;
+
+function requestClient(method, params = {}, timeoutMs = ROOTS_REQUEST_TIMEOUT_MS) {
+  const id = `sf-req-${++clientReqSeq}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingClientRequests.delete(id);
+      reject(new Error(`Client request ${method} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    pendingClientRequests.set(id, { resolve, reject, timer });
+    write({ jsonrpc: "2.0", id, method, params });
+  });
+}
+
+function handleClientResponse(msg) {
+  if (!msg || typeof msg !== "object") return false;
+  if (typeof msg.method === "string") return false;
+  if (msg.id === undefined || msg.id === null) return false;
+  if (!("result" in msg) && !("error" in msg)) return false;
+  const key = String(msg.id);
+  const pendingReq = pendingClientRequests.get(key);
+  if (!pendingReq) return true;
+  pendingClientRequests.delete(key);
+  clearTimeout(pendingReq.timer);
+  if ("error" in msg && msg.error !== undefined) {
+    pendingReq.reject(new Error(String(msg.error?.message || JSON.stringify(msg.error))));
+  } else {
+    pendingReq.resolve(msg.result);
+  }
+  return true;
+}
+
+function refreshRootsFromClient() {
+  if (!legacyHandshake || !clientSupportsRoots) return;
+  if (rootsFetchInFlight) {
+    rootsRefetchQueued = true;
+    return;
+  }
+  rootsFetchInFlight = true;
+  requestClient("roots/list", {}, ROOTS_REQUEST_TIMEOUT_MS)
+    .then((result) => {
+      if (Array.isArray(result?.roots)) {
+        const ws = workspaceFromRoots(result.roots);
+        setRootsWorkspace(ws);
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      rootsFetchInFlight = false;
+      if (rootsRefetchQueued) {
+        rootsRefetchQueued = false;
+        scheduleRootsRefresh();
+      }
+    });
+}
+
+function scheduleRootsRefresh() {
+  if (!legacyHandshake || !clientSupportsRoots) return;
+  if (rootsDebounceTimer) clearTimeout(rootsDebounceTimer);
+  rootsDebounceTimer = setTimeout(() => {
+    rootsDebounceTimer = null;
+    refreshRootsFromClient();
+  }, ROOTS_CHANGE_DEBOUNCE_MS);
+  rootsDebounceTimer.unref?.();
+}
+
 async function handle(msg) {
+  if (handleClientResponse(msg)) return;
   const { id, method, params } = msg;
   const askedVersion = eraVersion(params);
   // `initialize` 永远按 legacy 处理，哪怕它带了 modern `_meta`——规范原文就是
@@ -990,6 +1190,13 @@ async function handle(msg) {
   switch (method) {
     case "initialize": {
       updateNotice.start(); // 握手时开查，等第一次工具调用返回时结果多半已经到了
+      legacyHandshake = true;
+      clientSupportsRoots = Boolean(params?.capabilities?.roots);
+      initialRootsRequested = false;
+      if (rootsFallbackTimer) {
+        clearTimeout(rootsFallbackTimer);
+        rootsFallbackTimer = null;
+      }
       // 客户端自报的家门。它只是身份的第一段，另外三段（形态/工作区/会话名）在本机取证，
       // 放到回完这一帧之后再算。之后每一帧 call 都带着拼好的结果
       bridge.setClientInfo(params?.clientInfo && typeof params.clientInfo === "object" ? params.clientInfo : null);
@@ -1004,9 +1211,33 @@ async function handle(msg) {
         serverInfo: SERVER_INFO,
         instructions: INSTRUCTIONS,
       });
+      if (clientSupportsRoots) {
+        rootsFallbackTimer = setTimeout(() => {
+          rootsFallbackTimer = null;
+          if (!initialRootsRequested) {
+            initialRootsRequested = true;
+            refreshRootsFromClient();
+          }
+        }, ROOTS_FALLBACK_DELAY_MS);
+        rootsFallbackTimer.unref?.();
+      }
       return;
     }
     case "notifications/initialized":
+      if (rootsFallbackTimer) {
+        clearTimeout(rootsFallbackTimer);
+        rootsFallbackTimer = null;
+      }
+      if (legacyHandshake && clientSupportsRoots && !initialRootsRequested) {
+        initialRootsRequested = true;
+        refreshRootsFromClient();
+      }
+      return;
+    case "notifications/roots/list_changed":
+      if (legacyHandshake && !modern) {
+        clientSupportsRoots = true;
+        scheduleRootsRefresh();
+      }
       return;
     case "notifications/cancelled": {
       // 真的把活停掉。以前这里是 `return;`——收下就丢，浏览器那头照样跑完。
@@ -1077,7 +1308,7 @@ async function handle(msg) {
       // **排在 beginCall 之前**：beginCall 一旦落表，中间任何一句抛出去都会让这条记录
       // 永远留在 inflightCalls 里（handle 的调用方只会回一个 -32603，不经过 track.done）
       noteRpcMeta(params?._meta, params?.name);
-      const agentInfo = agentForFrame();
+      const agentInfo = agentForFrame(sid);
       // 取消 / 进度的记账。两件事共用一个入口是刻意的：它们盯的是同一个东西
       // ——「这一次 tools/call 现在到哪一步了」
       const key = id === undefined || id === null ? null : String(id);

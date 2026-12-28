@@ -301,25 +301,35 @@
   .sess.dormant .label, .sess.dormant .tabrow { opacity: 0.72; }
   .sess.orphan { border-style: dashed; }
   .sess.orphan .sdot { opacity: 0.45; }
-  /* 卡片头：任务名 + 谁在开 + 页数 + 放开；左侧色条即标签组颜色 */
+  /* 卡片头：第一行任务名 + 状态/页数/按钮，下方全宽展示客户端/仓库分支与会话标题 */
   .sess-head {
-    display: flex; align-items: flex-start; gap: 9px; min-width: 0;
-    padding: 11px 12px 10px; border-left: 3px solid var(--sc, var(--acc));
+    display: flex; flex-direction: column; min-width: 0;
+    padding: 10px 12px 9px; border-left: 3px solid var(--sc, var(--acc));
   }
+  .sess-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
   .sess.bad .sess-head { background: var(--bad-bg); }
   .sess.warn .sess-head { background: var(--warn-bg); }
   .sess-head .sdot { display: none; }
-  .sess-title { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-  .sess-head .label { font-size: 13.5px; font-weight: 650; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .sess-head .tabn { flex: none; margin-top: 1px; font-size: 11px; color: var(--mut); }
+  .sess-head .label {
+    flex: 1; min-width: 0; font-size: 13.5px; font-weight: 650;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .sess-head .tabn { flex: none; font-size: 11px; color: var(--mut); }
   /* 身份是静音文字不是 chip：状态那几个 chip 要能在一列卡片里跳出来 */
   .sess-head .agent {
-    margin-top: 3px; font-size: 11px; line-height: 1.4; color: var(--mut);
-    max-width: 100%; display: flex; gap: 0 4px; min-width: 0; overflow: hidden; white-space: nowrap;
+    margin-top: 4px; font-size: 11px; line-height: 1.4; color: var(--mut);
+    max-width: 100%; display: flex; align-items: center; gap: 0 6px; min-width: 0; overflow: hidden; white-space: nowrap;
   }
-  .sess-head .agent .who { flex: none; }
-  .sess-head .agent .ws { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .sess-head .agent.asess { display: block; margin-top: 0; opacity: 0.75; text-overflow: ellipsis; }
+  .sess-head .agent .who { flex: none; max-width: 62%; overflow: hidden; text-overflow: ellipsis; }
+  .sess-head .agent .ws {
+    flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    font-size: 10.5px; color: var(--mut); background: var(--sunk); border: 1px solid var(--bd2);
+    border-radius: 4px; padding: 0 5px; line-height: 1.45;
+  }
+  .sess-head .agent.asess {
+    display: block; margin-top: 2px; opacity: 0.78;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   .chip { flex: none; margin-top: 1px; font-size: 10px; font-weight: 600; border-radius: 99px; padding: 1px 6px; }
   .chip.orphan, .chip.dormant { background: var(--sunk); color: var(--mut); }
   .chip.attention { color: var(--warn); background: var(--warn-bg); }

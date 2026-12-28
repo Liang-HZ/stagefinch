@@ -406,7 +406,7 @@ export function isLauncherFor(command, self) {
  * 全项目只此一份走链实现：agent-identity.mjs 的 resolveClientPid 换个 info 取数口
  * 调它（那边手里有 ps 快照）。两处认到的必须是同一个进程，所以循环不许再抄一遍。
  */
-export function clientPid({ ppid = process.ppid, self = process.argv[1], info = processInfo, maxHops = 3 } = {}) {
+export function clientPid({ ppid = process.ppid, self = process.argv[1], info = processInfo, maxHops = 5 } = {}) {
   let cur = ppid;
   for (let hops = 0; hops < maxHops; hops++) {
     const { ppid: up, command } = info(cur);

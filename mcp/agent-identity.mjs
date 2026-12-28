@@ -98,12 +98,14 @@
 import fsMod from "node:fs";
 import osMod from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import zlibMod from "node:zlib";
 import { execFileSync } from "node:child_process";
 
 // 走父进程链只有一份实现（连同它的启动器判据 isLauncherFor），见 resolveClientPid
 import { clientPid } from "./session-id.mjs";
 import { isWinRoot, isWinTerminal, winProc } from "./proc-win.mjs";
+import { readEnv } from "./env.mjs";
 
 /* 字段一律截断后再往外发：这些值都来自别人（客户端字符串、目录名、会话标题） */
 export function clip(v, max) {
@@ -450,7 +452,7 @@ export function userDataDirFrom(startPid, snap, { fs = fsMod, maxHops = 6 } = {}
  * 改一处漏一处的形状。这里只负责换个取数口：ps 快照已经在手上了（同一张，一跳都不额外
  * 花进程），快照里没有的进程按「读不到」处理，和 processInfo 的回落一致。
  */
-export function resolveClientPid(ppid, snap, self, { maxHops = 3 } = {}) {
+export function resolveClientPid(ppid, snap, self, { maxHops = 5 } = {}) {
   return clientPid({
     ppid: Number(ppid),
     self,
@@ -487,6 +489,121 @@ export function resolveClientPid(ppid, snap, self, { maxHops = 3 } = {}) {
  * 的真项目都是。这条以前挂在最前面，把它们连同管道工程一并判成 null——用户在
  * worktree 里跑，弹窗上的工作区就整个空掉，而那恰恰是最需要认出仓库的时候。
  */
+/** 读 .git/HEAD：返回分支名（<=40）或 detached HEAD 的 `@<7hex>`；读不到返回 null */
+function readGitHead(gitDir, fs = fsMod) {
+  let raw;
+  try {
+    raw = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8");
+  } catch {
+    return null;
+  }
+  const line = String(raw || "").split(/\r?\n/)[0].trim();
+  if (!line) return null;
+  const ref = /^ref:\s*refs\/heads\/(.+)$/.exec(line);
+  if (ref) return clip(ref[1].trim(), 40);
+  if (/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(line)) return `@${line.slice(0, 7).toLowerCase()}`;
+  return null;
+}
+
+/** 解析 linked worktree 的 commondir，还原主仓库名 */
+function readGitCommonRepoName(gitDir, fs = fsMod) {
+  let raw;
+  try {
+    raw = fs.readFileSync(path.join(gitDir, "commondir"), "utf8");
+  } catch {
+    return null;
+  }
+  const rel = String(raw || "").split(/\r?\n/)[0].trim();
+  if (!rel) return null;
+  const commonDir = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(gitDir, rel);
+  const base = path.basename(commonDir);
+  if (base === ".git") {
+    const parent = path.dirname(commonDir);
+    if (!parent || parent === commonDir) return null;
+    return clip(path.basename(parent), 40);
+  }
+  if (base.endsWith(".git") && base.length > 4) return clip(base.slice(0, -4), 40);
+  return clip(base, 40);
+}
+
+/**
+ * 零子进程读取工作区详情（含 git 仓库名、分支、linked worktree 主仓还原与绝对路径）。
+ * 保持与 readWorkspace 完全一致的噪音排除（`/`、盘根、`$HOME`、临时目录、非 git 隐藏目录）。
+ */
+export function readWorkspaceDetails(cwd, { fs = fsMod, home = osMod.homedir(), tmp } = {}) {
+  const start = typeof cwd === "string" && cwd.trim() ? path.resolve(cwd.trim()) : null;
+  if (!start || start === "/" || start === path.parse(start).root) return null;
+  const fold = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const sameAs = (a, b) => fold(a) === fold(b);
+  const under = (p, base) => fold(p).startsWith(fold(base) + path.sep);
+  const tmps = tmp !== undefined ? [tmp] : [osMod.tmpdir(), "/tmp", "/private/tmp"];
+  for (const t of tmps) {
+    const r = t && path.resolve(t);
+    if (r && (sameAs(start, r) || under(start, r))) return null;
+  }
+  const hiddenSeg = start.split(path.sep).some((seg) => seg.length > 1 && seg.startsWith("."));
+  const homeAbs = home ? path.resolve(home) : null;
+  let dir = start;
+  for (let i = 0; i < 64; i++) {
+    if (homeAbs && sameAs(dir, homeAbs)) break;
+    const gitEntry = path.join(dir, ".git");
+    let st = null;
+    try {
+      if (typeof fs.statSync === "function") st = fs.statSync(gitEntry);
+      else if (fs.existsSync(gitEntry)) st = { isDirectory: () => true, isFile: () => false };
+    } catch {}
+    if (st) {
+      const dirBase = clip(path.basename(dir), 40);
+      if (!dirBase) return null;
+      let gitRepo = dirBase;
+      let gitBranch = null;
+      let gitWorktree = null;
+      if (st.isDirectory()) {
+        gitBranch = readGitHead(gitEntry, fs);
+      } else if (st.isFile()) {
+        try {
+          const text = fs.readFileSync(gitEntry, "utf8");
+          const m = /^\s*gitdir:\s*(.+?)\s*$/m.exec(String(text || ""));
+          if (m) {
+            const rawGitDir = m[1].trim();
+            const gitDir = path.isAbsolute(rawGitDir) ? path.resolve(rawGitDir) : path.resolve(dir, rawGitDir);
+            gitBranch = readGitHead(gitDir, fs);
+            const commonRepo = readGitCommonRepoName(gitDir, fs);
+            if (commonRepo) {
+              gitRepo = commonRepo;
+              gitWorktree = dirBase;
+            }
+          }
+        } catch {}
+      }
+      const name = gitRepo || dirBase;
+      return {
+        name,
+        kind: "git",
+        path: clip(dir, 240),
+        gitRepo,
+        gitBranch,
+        gitWorktree,
+      };
+    }
+    const up = path.dirname(dir);
+    if (!up || up === dir) break;
+    dir = up;
+  }
+  if (hiddenSeg) return null;
+  if (homeAbs && sameAs(start, homeAbs)) return null;
+  const base = clip(path.basename(start), 40);
+  if (!base) return null;
+  return {
+    name: base,
+    kind: "dir",
+    path: clip(start, 240),
+    gitRepo: null,
+    gitBranch: null,
+    gitWorktree: null,
+  };
+}
+
 export function readWorkspace(cwd, { fs = fsMod, home = osMod.homedir(), tmp } = {}) {
   const start = typeof cwd === "string" && cwd ? path.resolve(cwd) : null;
   // Windows 上「/」resolve 成盘根 C:\，一样不算工作区
@@ -912,18 +1029,186 @@ export function pidAlive(pid) {
   }
 }
 
+/** 允许的形态枚举（L1 自报 / L2 环境变量与 CLI 参数校验） */
+const VALID_SURFACES = new Set(["app", "cli", "ide", "web"]);
+
+function normalizeSurface(v) {
+  if (typeof v !== "string") return null;
+  const s = v.trim().toLowerCase();
+  return VALID_SURFACES.has(s) ? s : null;
+}
+
+/** Gemini macOS App 协议信封形如 `gemini-<server-id>-client`（结构化协议信封，非自然语言） */
+const GEMINI_APP_CLIENT_RE = /^gemini-[a-z0-9][a-z0-9._-]{0,60}-client$/i;
+
+/** 封闭精确映射表：已知 MCP `clientInfo.name` 协议标识（大小写不敏感） */
+const CLIENT_INFO_MAP = new Map([
+  ["antigravity", { brand: "Antigravity", surface: "app", stripVersion: true, source: "client-info-map" }],
+  ["antigravity-client", { brand: "Antigravity", surface: "app", stripVersion: true, source: "client-info-map" }],
+  ["cursor-vscode", { brand: "Cursor", surface: "ide", stripVersion: true, source: "client-info-map" }],
+  ["cursor", { brand: "Cursor", surface: "ide", stripVersion: true, source: "client-info-map" }],
+  ["gemini-cli", { brand: "Gemini CLI", surface: "cli", stripVersion: false, source: "client-info-map" }],
+  ["codex-mcp-client", { brand: "Codex", surface: "cli", stripVersion: true, source: "client-info-map" }],
+  ["codex-cli", { brand: "Codex", surface: "cli", stripVersion: true, source: "client-info-map" }],
+  ["codex", { brand: "Codex", surface: "cli", stripVersion: true, source: "client-info-map" }],
+  ["claude-code", { brand: "Claude Code", surface: null, stripVersion: false, source: "client-info-map" }],
+  ["claude-ai", { brand: "Claude", surface: "app", stripVersion: false, source: "client-info-map" }],
+  ["claude-desktop", { brand: "Claude", surface: "app", stripVersion: false, source: "client-info-map" }],
+  ["opencode", { brand: "OpenCode", surface: null, stripVersion: false, source: "client-info-map" }],
+  ["dsh-mcp-client", { brand: "DeepSeek Harness", surface: null, stripVersion: true, source: "client-info-map" }],
+  ["dsh", { brand: "DeepSeek Harness", surface: null, stripVersion: true, source: "client-info-map" }],
+  ["kimi-cli", { brand: "Kimi", surface: "cli", stripVersion: false, source: "client-info-map" }],
+  ["kimi", { brand: "Kimi", surface: "cli", stripVersion: false, source: "client-info-map" }],
+  ["stepcode", { brand: "StepCode", surface: "app", stripVersion: false, source: "client-info-map" }],
+  ["minimax-code", { brand: "MiniMax Code", surface: "app", stripVersion: false, source: "client-info-map" }],
+  ["windsurf", { brand: "Windsurf", surface: "ide", stripVersion: true, source: "client-info-map" }],
+  ["windsurf-client", { brand: "Windsurf", surface: "ide", stripVersion: true, source: "client-info-map" }],
+  ["zed", { brand: "Zed", surface: "ide", stripVersion: false, source: "client-info-map" }],
+  ["vscode", { brand: "VS Code", surface: "ide", stripVersion: true, source: "client-info-map" }],
+  ["visual-studio-code", { brand: "VS Code", surface: "ide", stripVersion: true, source: "client-info-map" }],
+  ["github-copilot", { brand: "VS Code", surface: "ide", stripVersion: true, source: "client-info-map" }],
+  ["cline", { brand: "Cline", surface: "ide", stripVersion: false, source: "client-info-map" }],
+  ["roo-code", { brand: "Roo Code", surface: "ide", stripVersion: false, source: "client-info-map" }],
+  ["goose", { brand: "Goose", surface: null, stripVersion: false, source: "client-info-map" }],
+  ["continue", { brand: "Continue", surface: "ide", stripVersion: false, source: "client-info-map" }],
+]);
+
+/**
+ * 确定性归一化已知 MCP `clientInfo.name`（封闭精确字典 + `gemini-*-client` 结构化协议信封）。
+ * 未命中返回 null。
+ */
+export function normalizeClientInfo(clientInfo) {
+  const raw = typeof clientInfo === "string" ? clientInfo.trim() : typeof clientInfo?.name === "string" ? clientInfo.name.trim() : "";
+  if (!raw) return null;
+  const hit = CLIENT_INFO_MAP.get(raw.toLowerCase());
+  if (hit) return { ...hit };
+  if (GEMINI_APP_CLIENT_RE.test(raw)) {
+    return { brand: "Gemini App", surface: "app", stripVersion: true, source: "client-info-pattern" };
+  }
+  return null;
+}
+
 /**
  * clientInfo 里这个名字含不含身份信息（见文件头：桌面端本地 agent 模式报的是机器串）。
  * 带冒号的名字是命名空间化的机器标识（实测 WorkBuddy 的连接器代理报
  * `connector:custom-mcp:agent-in-chrome`——后半截还是我们自己在它配置里的名字），
- * 没有一家把品牌写成这样。
+ * 没有一家把品牌写成这样。`gemini-*-client` 同样是客户端拼接的协议机器串。
  */
 export function informativeName(name) {
-  const s = clip(name, 40);
+  if (typeof name !== "string") return null;
+  const raw = name.trim();
+  if (!raw) return null;
+  if (/^local-agent-mode-/i.test(raw)) return null;
+  if (raw.includes(":")) return null;
+  if (GEMINI_APP_CLIENT_RE.test(raw)) return null;
+  return clip(raw, 40);
+}
+
+/**
+ * 解析显式传入的工作区值：仅绝对路径或显式相对路径（`./`、`../`）按文件系统路径走
+ * readWorkspaceDetails；裸工作区名（如 `"dev"` / `"tmp"`）绝不相对 process.cwd() 探盘
+ * （桌面客户端常以 `cwd="/"` 拉起 server，探盘会把 `"dev"` 绑到 `/dev`、把 `"tmp"` 判成临时目录）。
+ */
+function resolveExplicitWorkspace(rawWs, gitBranchOverride = null, opts = {}) {
+  const s = typeof rawWs === "string" ? rawWs.trim() : "";
   if (!s) return null;
-  if (/^local-agent-mode-/i.test(s)) return null;
-  if (s.includes(":")) return null;
-  return s;
+  const fs = opts.fs || fsMod;
+  const isAbs = path.isAbsolute(s);
+  let treatAsPath = isAbs;
+  if (!treatAsPath && /^\.\.?(?:[\\/]|$)/.test(s)) {
+    try {
+      treatAsPath = typeof fs.statSync === "function" && fs.statSync(path.resolve(s)).isDirectory();
+    } catch {
+      treatAsPath = false;
+    }
+  }
+  if (treatAsPath) {
+    const details = readWorkspaceDetails(isAbs ? s : path.resolve(s), opts);
+    if (!details) return null;
+    const br = clip(gitBranchOverride, 40);
+    return br ? { ...details, gitBranch: br } : details;
+  }
+  const name = clip(s, 40);
+  if (!name) return null;
+  return {
+    name,
+    kind: "dir",
+    path: null,
+    gitRepo: null,
+    gitBranch: clip(gitBranchOverride, 40),
+    gitWorktree: null,
+  };
+}
+
+/**
+ * L2 确定性启动器契约：CLI 参数覆盖 `STAGEFINCH_*` / `AGENT_IN_CHROME_*` 环境变量。
+ * 没有任何项设置时返回 null。
+ */
+export function readEnvIdentity(env = process.env, cliFlags = {}, opts = {}) {
+  const flags = cliFlags && typeof cliFlags === "object" ? cliFlags : {};
+  const sources = {};
+
+  const cliBrand = clip(flags.clientName, 40);
+  const envBrand = clip(readEnv("CLIENT_NAME", env), 40);
+  const brand = cliBrand || envBrand || null;
+  if (brand) sources.brand = cliBrand ? "cli-flag" : "env";
+
+  const hasCliSurface = clip(flags.clientSurface, 20) !== null;
+  const surface = hasCliSurface ? normalizeSurface(flags.clientSurface) : normalizeSurface(readEnv("CLIENT_SURFACE", env));
+  if (surface) sources.surface = hasCliSurface ? "cli-flag" : "env";
+
+  const cliBranch = clip(flags.gitBranch, 40);
+  const envBranch = clip(readEnv("GIT_BRANCH", env), 40);
+  const gitBranch = cliBranch || envBranch || null;
+  if (gitBranch) sources.gitBranch = cliBranch ? "cli-flag" : "env";
+
+  const cliWsRaw = typeof flags.workspace === "string" ? flags.workspace.trim() : "";
+  const envWsVal = readEnv("WORKSPACE", env);
+  const envWsRaw = typeof envWsVal === "string" ? envWsVal.trim() : "";
+  const wsRaw = cliWsRaw || envWsRaw || null;
+  const workspaceDetails = wsRaw ? resolveExplicitWorkspace(wsRaw, gitBranch, opts) : null;
+  if (workspaceDetails) sources.workspace = cliWsRaw ? "cli-flag" : "env";
+
+  const cliSession = clip(flags.sessionTitle, 60);
+  const envSession = clip(readEnv("SESSION_TITLE", env), 60);
+  const session = cliSession || envSession || null;
+  if (session) sources.session = cliSession ? "cli-flag" : "env";
+
+  if (!brand && !surface && !workspaceDetails && !gitBranch && !session) return null;
+  return { brand, surface, workspaceDetails, gitBranch, session, sources };
+}
+
+/**
+ * L3 MCP `roots/list` 解析：优先将首个有效 `file://` URI 交给 readWorkspaceDetails；
+ * 若无有效目录，则回落到首个带有效 `name` 的 root。
+ */
+export function workspaceFromRoots(roots, opts = {}) {
+  if (!Array.isArray(roots) || roots.length === 0) return null;
+  for (const r of roots) {
+    if (!r || typeof r !== "object" || typeof r.uri !== "string") continue;
+    const uri = r.uri.trim();
+    if (!/^file:\/\//i.test(uri)) continue;
+    try {
+      const p = fileURLToPath(uri);
+      const details = readWorkspaceDetails(p, opts);
+      if (details) return details;
+    } catch {}
+  }
+  for (const r of roots) {
+    if (!r || typeof r !== "object") continue;
+    const name = clip(r.name, 40);
+    if (name) {
+      return {
+        name,
+        kind: "dir",
+        path: null,
+        gitRepo: null,
+        gitBranch: null,
+        gitWorktree: null,
+      };
+    }
+  }
+  return null;
 }
 
 /*
@@ -932,6 +1217,7 @@ export function informativeName(name) {
  */
 export function probeLocal({
   env = process.env,
+  cliFlags = null,
   cwd = process.cwd(),
   ppid = process.ppid,
   self = process.argv[1],
@@ -957,7 +1243,9 @@ export function probeLocal({
   // 只是它 spawn 我们时顺手给的（桌面端给的是 `/`）
   // tmp 不传就别造一个传下去：readWorkspace 把显式 tmp 当作对排除表的完全覆盖，
   // 这里替它填上 os.tmpdir() 会把默认表里另两条（/tmp、/private/tmp）弄丢
-  const ws = readWorkspace(file?.cwd || cwd, tmp !== undefined ? { fs, home, tmp } : { fs, home });
+  const wsOpts = tmp !== undefined ? { fs, home, tmp } : { fs, home };
+  const ws = readWorkspaceDetails(file?.cwd || cwd, wsOpts);
+  const envIdentity = readEnvIdentity(env, cliFlags || {}, wsOpts);
 
   return {
     brandFallback: walked.brand,
@@ -967,6 +1255,12 @@ export function probeLocal({
     surface,
     workspace: ws?.name || null,
     workspaceKind: ws?.kind || null,
+    workspacePath: ws?.path || null,
+    gitRepo: ws?.gitRepo || null,
+    gitBranch: ws?.gitBranch || null,
+    gitWorktree: ws?.gitWorktree || null,
+    workspaceDetails: ws,
+    envIdentity,
     // 客户端自己在命令行里写的数据目录（Electron 系都有）。从**我们的直接父进程**
     // 起往上扫，不是从 clientPid 起：那个开关常常就挂在被 resolveClientPid 跳过的
     // 插件宿主那一跳上（实测 Trae CN 就是）
@@ -2592,7 +2886,18 @@ export function readSessionTitle(local, { fs = fsMod, home = osMod.homedir(), en
  * `session.directory`。三者都**不是**从 spawn 时的 cwd 推的，所以排在进程级那份前面。
  */
 export function readSessionIdentity(local, { fs = fsMod, home = osMod.homedir(), env = process.env, exec = execFileSync, alive = pidAlive, meta = null, tmp, tool = null, at = null } = {}) {
-  if (!local) return { title: null, workspace: null, workspaceKind: null };
+  if (!local) {
+    return {
+      title: null,
+      workspace: null,
+      workspaceKind: null,
+      workspaceDetails: null,
+      workspacePath: null,
+      gitRepo: null,
+      gitBranch: null,
+      gitWorktree: null,
+    };
+  }
   const ds = readDshSession(local, { env, home, fs, meta });
   const title = readSessionTitle(local, { fs, home, env, exec, alive, meta, dsh: ds, tool, at });
   // tmp 不传就别造一个传下去——理由同 probeLocal 里那句：显式 tmp 是对排除表的完全覆盖
@@ -2606,62 +2911,265 @@ export function readSessionIdentity(local, { fs = fsMod, home = osMod.homedir(),
   // 场景下比进程级那份硬。
   const oc = isOpencodeClient(local.clientCommand) ? opencodeSessionOf(tool, at, { env, home, fs, exec }) : null;
   const wsDir = ds?.cwd || agDir || oc?.directory;
-  const ws = wsDir ? readWorkspace(wsDir, tmp !== undefined ? { fs, home, tmp } : { fs, home }) : null;
-  return { title, workspace: ws?.name || null, workspaceKind: ws?.kind || null };
+  const ws = wsDir ? readWorkspaceDetails(wsDir, tmp !== undefined ? { fs, home, tmp } : { fs, home }) : null;
+  return {
+    title,
+    workspace: ws?.name || null,
+    workspaceKind: ws?.kind || null,
+    workspaceDetails: ws || null,
+    workspacePath: ws?.path || null,
+    gitRepo: ws?.gitRepo || null,
+    gitBranch: ws?.gitBranch || null,
+    gitWorktree: ws?.gitWorktree || null,
+  };
 }
 
-/*
- * 拼出发给扩展的那个 agent 对象。`name/title` 是客户端自报的原文（照旧原样带上），
- * `brand/version/surface/workspace/session` 是给人看的那几段。一段证据都没有就返回
- * null——帧里连 agent 键都不加。
- *
- * 品牌的优先级是 **title > 父进程链 > name**：title 是协议里专门留给「人看的名字」的
- * 字段，客户端报了它就是郑重报过家门；没报 title 的，父进程链认到的 .app 包名 / 裸进程名
- * 比 name 可信——name 常常是发协议帧的那层中间件在自报，显示出来就是冒名顶替；链上一点
- * 证据都没有（ps 不可用、真的是裸 CLI）才轮到 name。
- *
- * 版本号必须跟品牌**同源**：品牌来自 clientInfo 就用 clientInfo.version，来自 .app 包就读
- * 包的 Info.plist，来自裸进程名就没有版本。两头各取一段拼出来的版本比不显示还糟。
- */
+/** 识别对象形态的 composeAgent(input) 入参 */
+const COMPOSE_INPUT_KEYS = [
+  "clientInfo",
+  "local",
+  "chain",
+  "workspace",
+  "workspaceDetails",
+  "session",
+  "sessionTitle",
+  "sessionWorkspace",
+  "envIdentity",
+  "rootsWorkspace",
+  "selfReport",
+  "exec",
+];
+
+function normalizeWorkspaceInput(ws, opts = {}) {
+  if (!ws) return null;
+  if (typeof ws === "string") return resolveExplicitWorkspace(ws, null, opts);
+  if (typeof ws !== "object") return null;
+  const name = clip(ws.name || ws.workspace || ws.gitRepo, 40);
+  if (!name) return null;
+  const rawKind = ws.kind ?? ws.workspaceKind;
+  const kind = rawKind === "git" || rawKind === "dir" ? rawKind : ws.gitRepo ? "git" : null;
+  return {
+    name,
+    kind,
+    path: clip(ws.path || ws.workspacePath, 240),
+    gitRepo: clip(ws.gitRepo, 40),
+    gitBranch: clip(ws.gitBranch, 40),
+    gitWorktree: clip(ws.gitWorktree, 40),
+  };
+}
+
 /**
- * 拼出发给扩展的那个 agent 对象。`name/title` 是客户端自报的原文（照旧原样带上，
- * 排查时要看得见客户端到底报了什么），`brand/version/surface/workspace/session`
- * 是给人看的那几段。一段证据都没有就返回 null——帧里连 agent 键都不加，老行为原样。
+ * 拼出发给扩展的那个 agent 对象。支持两种调用形态：
+ *   1. 旧位置参数：`composeAgent(clientInfo, local, sessionTitle, opts)`
+ *   2. 组合对象：`composeAgent({ clientInfo, local, chain, workspace, workspaceDetails,
+ *      session, sessionWorkspace, envIdentity, rootsWorkspace, selfReport, exec, fs, home, tmp })`
  *
- * 品牌的优先级是 **title > 父进程链 > name**：
- *   - title 是协议里专门留给「人看的名字」的字段，客户端报了它就是郑重报过家门
- *     （Claude Code 报「Claude Code」）；
- *   - 没报 title 的，父进程链认到的 .app 包名 / 裸进程名比 name 可信——name 常常
- *     是**发协议帧的那层中间件**在自报（实测：Qoder 里报的是内嵌的 mcphost，
- *     WorkBuddy 的连接器代理报 connector:custom-mcp:*），显示出来就是冒名顶替；
- *   - 链上一点证据都没有（ps 不可用、真的是裸 CLI）才轮到 name——真拿 mcphost
- *     CLI 当客户端的人，看到「mcphost」是对的。
- *
- * 版本号必须跟品牌**同源**：品牌来自 clientInfo 就用 clientInfo.version，来自
- * .app 包就读包的 Info.plist（Trae 的 clientInfo.version 是底下 VS Code 的
- * 1.107.1，它自己的版本 3.3.83 只有包里有），来自裸进程名就没有版本。两头各取
- * 一段拼出「Qoder CN 0.1.0」这种话，比不显示还糟。
+ * 多层确定性优先级（无自然语言猜测）：
+ *   品牌   L1 selfReport.client > L2 env/cli > clientInfo.title > L4 进程链（Gemini.app + gemini-*-client 归一为 Gemini App 并保留 Info.plist 版本）
+ *          > L3 normalizeClientInfo(clientInfo.name) > informativeName(clientInfo.name)
+ *   形态   L1 selfReport.surface > L2 env/cli > L4 进程链 > L3 normalizeClientInfo.surface
+ *   工作区 L1 selfReport.workspace > L2 env/cli > L3 MCP roots > L4 会话记录 cwd > L4 进程 cwd
+ *   会话名 L1 selfReport.session > L2 env/cli > L4 会话记录标题
  */
-export function composeAgent(clientInfo, local, sessionTitle, { exec = execFileSync } = {}) {
+export function composeAgent(first, localArg, sessionArg, optsArg) {
+  const isObjInput =
+    arguments.length === 1 &&
+    first &&
+    typeof first === "object" &&
+    COMPOSE_INPUT_KEYS.some((k) => Object.prototype.hasOwnProperty.call(first, k));
+
+  const clientInfo = isObjInput ? first.clientInfo : first;
+  const local = isObjInput ? first.local || null : localArg || null;
+  const chain = isObjInput ? first.chain || null : null;
+  const sessionTitle = isObjInput ? (first.session ?? first.sessionTitle ?? null) : (sessionArg ?? null);
+  const opts = isObjInput ? first : (optsArg && typeof optsArg === "object" ? optsArg : {});
+
+  const exec = opts.exec || execFileSync;
+  const wsOpts = {};
+  if (opts.fs !== undefined) wsOpts.fs = opts.fs;
+  if (opts.home !== undefined) wsOpts.home = opts.home;
+  if (opts.tmp !== undefined) wsOpts.tmp = opts.tmp;
+
+  const selfReport = opts.selfReport && typeof opts.selfReport === "object" ? opts.selfReport : null;
+  const envIdentity = opts.envIdentity !== undefined ? opts.envIdentity : (local?.envIdentity ?? null);
+  const rootsWorkspace = opts.rootsWorkspace || null;
+  const sessionWorkspace = opts.sessionWorkspace || null;
+  const explicitWorkspaceDetails = opts.workspaceDetails || null;
+  const explicitWorkspace = isObjInput ? first.workspace : opts.workspace;
+
+  const rawName = typeof clientInfo?.name === "string" ? clientInfo.name.trim() : "";
   const name = clip(clientInfo?.name, 40);
   const title = clip(clientInfo?.title, 40);
-  const chainBrand = local?.brandFallback || null;
-  const brand = title || chainBrand || informativeName(name) || null;
+  const rawVersion = clip(clientInfo?.version, 20);
+  const normClient = normalizeClientInfo(clientInfo);
+  const isGeminiEnvelope = GEMINI_APP_CLIENT_RE.test(rawName);
+
+  const chainBrand = clip(local?.brandFallback ?? chain?.brandFallback ?? chain?.brand, 40);
+  const brandAppDir = local?.brandAppDir ?? chain?.brandAppDir ?? chain?.appDir ?? null;
+  const chainSurface = normalizeSurface(local?.surface ?? chain?.surface);
+
+  const sources = {};
+
+  // --- Brand & source-matched version ---
+  const srClient = clip(selfReport?.client, 40);
+  const envBrand = clip(envIdentity?.brand, 40);
+  const infoName = informativeName(rawName);
+
+  let brand = null;
   let version = null;
-  if (brand) {
-    if (brand === title || !chainBrand) version = clip(clientInfo?.version, 20);
-    else version = local?.brandAppDir ? readBundleVersion(local.brandAppDir, { exec }) : null;
+  if (srClient) {
+    brand = srClient;
+    sources.brand = "self-report";
+  } else if (envBrand) {
+    brand = envBrand;
+    sources.brand = envIdentity?.sources?.brand || "env";
+  } else if (title) {
+    brand = title;
+    version = rawVersion;
+    sources.brand = "client-info-title";
+  } else if (chainBrand) {
+    brand = chainBrand.toLowerCase() === "gemini" && isGeminiEnvelope ? "Gemini App" : chainBrand;
+    version = brandAppDir ? readBundleVersion(brandAppDir, { exec }) : null;
+    sources.brand = "process-chain";
+  } else if (normClient) {
+    brand = normClient.brand;
+    version = normClient.stripVersion ? null : rawVersion;
+    sources.brand = normClient.source;
+  } else if (infoName) {
+    brand = infoName;
+    version = rawVersion;
+    sources.brand = "client-info-name";
   }
+
+  // --- Surface ---
+  const srSurface = normalizeSurface(selfReport?.surface);
+  const envSurface = normalizeSurface(envIdentity?.surface);
+  const normSurface = normalizeSurface(normClient?.surface);
+
+  let surface = null;
+  if (srSurface) {
+    surface = srSurface;
+    sources.surface = "self-report";
+  } else if (envSurface) {
+    surface = envSurface;
+    sources.surface = envIdentity?.sources?.surface || "env";
+  } else if (chainSurface) {
+    surface = chainSurface;
+    sources.surface = "process-chain";
+  } else if (normSurface) {
+    surface = normSurface;
+    sources.surface = normClient.source;
+  }
+
+  // --- Workspace & Git ---
+  let ws = null;
+  let wsSource = null;
+  if (selfReport?.workspace) {
+    ws = normalizeWorkspaceInput(selfReport.workspace, wsOpts);
+    if (ws) wsSource = "self-report";
+  }
+  if (!ws && envIdentity?.workspaceDetails) {
+    ws = normalizeWorkspaceInput(envIdentity.workspaceDetails, wsOpts);
+    if (ws) wsSource = envIdentity?.sources?.workspace || "env";
+  }
+  if (!ws && rootsWorkspace) {
+    ws = normalizeWorkspaceInput(rootsWorkspace, wsOpts);
+    if (ws) wsSource = "mcp-roots";
+  }
+  if (!ws && sessionWorkspace) {
+    ws = normalizeWorkspaceInput(sessionWorkspace, wsOpts);
+    if (ws) wsSource = "session-record";
+  }
+  if (!ws && explicitWorkspaceDetails) {
+    ws = normalizeWorkspaceInput(explicitWorkspaceDetails, wsOpts);
+    if (ws) wsSource = "process-cwd";
+  }
+  if (!ws && explicitWorkspace) {
+    ws = normalizeWorkspaceInput(explicitWorkspace, wsOpts);
+    if (ws) wsSource = "process-cwd";
+  }
+  if (!ws && local) {
+    if (local.workspaceDetails && (!local.workspace || local.workspace === local.workspaceDetails.name)) {
+      ws = normalizeWorkspaceInput(local.workspaceDetails, wsOpts);
+    } else if (local.workspace) {
+      ws = normalizeWorkspaceInput(
+        {
+          name: local.workspace,
+          kind: local.workspaceKind,
+          path: local.workspacePath,
+          gitRepo: local.gitRepo,
+          gitBranch: local.gitBranch,
+          gitWorktree: local.gitWorktree,
+        },
+        wsOpts
+      );
+    }
+    if (ws) wsSource = local.workspaceSource || "process-cwd";
+  }
+  if (wsSource) sources.workspace = wsSource;
+
+  const srBranch = clip(selfReport?.branch, 40);
+  const envBranch = clip(envIdentity?.gitBranch, 40);
+  const gitBranch = srBranch || envBranch || ws?.gitBranch || null;
+
+  // --- Session ---
+  const srSession = clip(selfReport?.session, 60);
+  const envSession = clip(envIdentity?.session, 60);
+  const recSession = clip(sessionTitle, 60);
+
+  let session = null;
+  if (srSession) {
+    session = srSession;
+    sources.session = "self-report";
+  } else if (envSession) {
+    session = envSession;
+    sources.session = envIdentity?.sources?.session || "env";
+  } else if (recSession) {
+    session = recSession;
+    sources.session = "session-record";
+  }
+
   const a = {
     name,
     title,
     version,
     brand,
-    surface: local?.surface || null,
-    workspace: local?.workspace || null,
-    workspaceKind: local?.workspaceKind || null,
-    session: clip(sessionTitle, 60),
+    surface,
+    workspace: ws?.name || null,
+    workspaceKind: ws?.kind || null,
+    workspacePath: ws?.path || null,
+    gitRepo: ws?.gitRepo || null,
+    gitBranch,
+    gitWorktree: ws?.gitWorktree || null,
+    session,
+    sources,
   };
-  if (!a.brand && !a.name && !a.title && !a.workspace && !a.session) return null;
+  if (!a.brand && !a.name && !a.title && !a.workspace && !a.gitBranch && !a.session && !srSurface && !envSurface) {
+    return null;
+  }
   return a;
+}
+
+/** 构造 `browser_status.identity` 结构化视图 */
+export function toStatusIdentity(agent, opts = {}) {
+  const a = agent && typeof agent === "object" ? agent : null;
+  const o = opts && typeof opts === "object" ? opts : {};
+  const taskLabel = typeof o.taskLabel === "string" ? o.taskLabel.trim() || null : (o.taskLabel ?? null);
+  const sources = a?.sources && typeof a.sources === "object" ? { ...a.sources } : {};
+  return {
+    clientDisplayName: a?.brand ?? null,
+    clientRawId: a?.name ?? null,
+    surface: a?.surface ?? null,
+    version: a?.version ?? null,
+    workspaceName: a?.workspace ?? null,
+    workspaceKind: a?.workspaceKind ?? null,
+    workspacePath: a?.workspacePath ?? null,
+    gitRepo: a?.gitRepo ?? null,
+    gitBranch: a?.gitBranch ?? null,
+    gitWorktree: a?.gitWorktree ?? null,
+    sessionTitle: a?.session ?? null,
+    taskLabel,
+    subagentTask: a?.task ?? null,
+    sources,
+  };
 }

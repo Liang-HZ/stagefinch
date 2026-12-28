@@ -1117,8 +1117,9 @@ section("10d. 跨帧寻址：身份靠握手确认，不靠 URL 猜");
     check(`被${label}的场景下页面没被误点`, r.who === "无", r.who);
   }
 
-  const hf = frameOf("id=hiddenf");
+  const hf = (fp.frames || []).find((f) => f.skipped);
   check("display:none 的跨源 iframe 被标成不可见并跳过", !!hf && /不可见/.test(hf.skipped || ""), JSON.stringify(hf));
+  check("隐藏 iframe 的 URL 已剥离查询参数（可见跨源帧仍保留）", !!hf && !/\?/.test(hf.url || "") && /\/frame$/.test(hf.url || "") && !!frameOf("id=oopif"), JSON.stringify(hf));
   check("隐藏帧里的元素没混进元素表", !named("iframe 内的按钮 hiddenf").length, JSON.stringify((fp.elements || []).map((e) => e.name)).slice(0, 400));
 
   // 全程不抢前台

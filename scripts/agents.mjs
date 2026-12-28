@@ -1543,12 +1543,22 @@ function printGenericSnippet(serverPath, mcpLauncher, platform = process.platfor
         `      { "mcpServers": { "${MCP_NAME}": ${JSON.stringify(guiSnippet)} } }\n` +
         `    · CLI 客户端（或用 npx -y ${PKG_NAME} serve）：\n` +
         `      { "mcpServers": { "${MCP_NAME}": ${JSON.stringify(cliSnippet)} } }\n` +
+        `    · 可选确定性身份声明（用于在扩展弹窗/标签组中精确显示客户端、形态、工作区与分支）：\n` +
+        `      环境变量：STAGEFINCH_CLIENT_NAME、STAGEFINCH_CLIENT_SURFACE (app|cli|ide|web)、\n` +
+        `               STAGEFINCH_WORKSPACE、STAGEFINCH_GIT_BRANCH、STAGEFINCH_SESSION_TITLE\n` +
+        `      CLI 参数（优先级高于环境变量，mcp-launcher.sh/.bat 原样透传，适合无 env 编辑框的 GUI）：\n` +
+        `               --client-name、--client-surface、--workspace、--git-branch、--session-title\n` +
         `    运行 npx -y ${PKG_NAME}@latest check --json --offline 可获取完整机器可读配置与 skill 路径。`,
       `\n  Manual stdio MCP setup for unlisted clients:\n` +
         `    · GUI / IDE clients (recommended; pins absolute node path for GUI apps without shell PATH):\n` +
         `      { "mcpServers": { "${MCP_NAME}": ${JSON.stringify(guiSnippet)} } }\n` +
         `    · CLI clients (or use "npx -y ${PKG_NAME} serve"):\n` +
         `      { "mcpServers": { "${MCP_NAME}": ${JSON.stringify(cliSnippet)} } }\n` +
+        `    · Optional deterministic identity contract (for clean client/surface/workspace/branch provenance):\n` +
+        `      Env vars:  STAGEFINCH_CLIENT_NAME, STAGEFINCH_CLIENT_SURFACE (app|cli|ide|web),\n` +
+        `                 STAGEFINCH_WORKSPACE, STAGEFINCH_GIT_BRANCH, STAGEFINCH_SESSION_TITLE\n` +
+        `      CLI flags (take precedence over env; forwarded cleanly through mcp-launcher.sh/.bat):\n` +
+        `                 --client-name, --client-surface, --workspace, --git-branch, --session-title\n` +
         `    Run \`npx -y ${PKG_NAME}@latest check --json --offline\` for complete machine-readable config & skill paths.`,
       lang
     )

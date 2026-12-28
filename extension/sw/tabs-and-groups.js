@@ -238,10 +238,18 @@ async function orphanGroups(agentWin) {
       // 四段身份跟着一起报（老条目缺什么就少显示什么，不猜）——弹窗上的遗留卡
       // 和活会话卡走的是同一个渲染函数
       agent: led.a || led.ag?.brand || null,
+      agentBrand: led.ag?.brand || led.a || null,
+      agentRawName: led.ag?.name || null,
+      agentVersion: led.ag?.version || null,
       agentSurface: led.ag?.surface || null,
       agentWorkspace: led.ag?.workspace || null,
       agentWorkspaceKind: led.ag?.workspaceKind || null,
+      agentWorkspacePath: led.ag?.workspacePath || null,
+      agentGitRepo: led.ag?.gitRepo || null,
+      agentGitBranch: led.ag?.gitBranch || null,
+      agentGitWorktree: led.ag?.gitWorktree || null,
       agentSession: led.ag?.session || null,
+      agentSources: led.ag?.sources || null,
       // 记着 sid、又还在窗口期内 = 原主随时可能回来认（见 RECLAIM_GRACE_MS）。
       // 自动解散那条路据此让开；弹窗照列不误，用户想现在就处置永远可以
       reclaimable: !!(led.s && Date.now() - Number(led.t || 0) < RECLAIM_GRACE_MS),
@@ -841,7 +849,7 @@ function releaseBookkeeping(sid, tabId) {
  * 一旦缩到最窄档就成了孤零零一个大彩球，跟组自己的颜色还打架。
  */
 function groupTitle(s, groupCount = 1) {
-  const label = s.label || GROUP_TITLE;
+  const label = s.label || s.agent?.session || s.agent?.brand || GROUP_TITLE;
   const budget = groupCount <= 2 ? 10 : groupCount <= 5 ? 4 : 1;
   if (label.length <= budget) return label;
   // 首字档不加省略号：一个字加个「…」等于宽度翻倍，那正是这一档要省的东西

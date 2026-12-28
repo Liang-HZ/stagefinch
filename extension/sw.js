@@ -11,7 +11,7 @@
 const HOST_NAME = "dev.stagefinch.host";
 const LEGACY_HOST_NAME = "org.liangai.agent_in_chrome";
 
-import { DEFAULT_STATE, DORMANT_SWEEP_ALARM, ORPHAN_SWEEP_ALARM, PENDING_UPDATE_KEY, S, SW_BOOTED_AT, SW_HOOKS, activeSessionCounts, agentBySid, agentLabel, attached, cancelledCalls, collectOpenHosts, detectBrowserName, ensureProfileIdentity, ensureRestored, genRuntimeId, groupLedgerDrop, groupLedgerTouch, humanHold, isValidProfileId, noteAgent, noteCancelled, ourTabs, persist, prefGet, prefSet, sanitizeProfileMeta, sessions, setProfileId, setProfileMeta, tabOwner, tabsOf } from "./sw/state.js";
+import { DEFAULT_STATE, DORMANT_SWEEP_ALARM, ORPHAN_SWEEP_ALARM, PENDING_UPDATE_KEY, S, SW_BOOTED_AT, SW_HOOKS, activeSessionCounts, agentBySid, agentLabel, attached, cancelledCalls, collectOpenHosts, detectBrowserName, ensureProfileIdentity, ensureRestored, genRuntimeId, groupLedgerDrop, groupLedgerTouch, groupLedgerWrite, humanHold, isValidProfileId, noteAgent, noteCancelled, ourTabs, persist, prefGet, prefSet, sanitizeProfileMeta, sessions, setProfileId, setProfileMeta, tabOwner, tabsOf } from "./sw/state.js";
 import { ensureAgentWindow, envelopePageFor, groupColor, handleDebuggerDetach, handleTabCreated, handleTabGroupRemoved, handleTabRemoved, handleTabUpdated, housekeeping, onSessionEnd, openAgentWindow, orphanGroups, reclaimForSid, releaseTab, sweepDormant, sweepOrphanGroups, syncGroupTitle, ungroupIfEmptying } from "./sw/tabs-and-groups.js";
 import { applyCursorPref, attach, collectAutoDismissed, collectFocusLosses, collectRecoveryReloads, detach, detachAll, ensureCursorPref, focusLossErrorSuffix, handleOverlayLeaseAlarm, handleStorageChanged, handleTabActivated, handleWindowFocusChanged } from "./sw/cdp-core.js";
 import { COOKIE_ASK_PREFIX, COOKIE_GRANT_PREFIX, COOKIE_ONCE_PREFIX, cookieDomainKey, cookieGateStore, cookieGrantCovers, cookiePendingAskCountCached, isSensitiveCookieDomain, pruneCookieGate } from "./sw/cookie-gate.js";
@@ -21,7 +21,7 @@ import { actTools } from "./sw/tools-act.js";
 import { debugTools } from "./sw/tools-debug.js";
 import { handleDebuggerEvent } from "./sw/network-and-redact.js";
 
-const VERSION = "0.65.1";
+const VERSION = "0.66.0";
 S.version = VERSION;
 if (!S.runtimeId) S.runtimeId = genRuntimeId();
 
@@ -557,10 +557,16 @@ async function onHostMessage(msg) {
   }
   if (msg.type === "agent-update") {
     // 会话名往往在第一次调用之后才生成；对话闲下来就再没有帧能把它带过来，
-    // 所以 server 在标题出现/变化时主动推这一帧。除了记身份什么都不做
+    // 所以 server 在标题出现/变化时主动推这一帧。除了记身份（及无显式 label 时刷新组标题）外什么都不做
     try {
       await ensureRestored();
-      noteAgent(String(msg.session || ""), msg.agent);
+      const sidStr = String(msg.session || "");
+      noteAgent(sidStr, msg.agent);
+      const s = sessions.get(sidStr);
+      if (s && s.groupId != null) {
+        groupLedgerWrite(s.groupId, s.agent, sidStr, s.label);
+        if (!s.label) await syncGroupTitle(s);
+      }
       await persist();
     } catch {}
     return;
@@ -805,16 +811,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
               // 谁在开这一组、开在哪、这段对话叫什么。多客户端并用时，光看颜色和
               // 任务名分不出谁是谁；同一个客户端开好几个会话时，光看品牌也分不出
               agent: agentLabel(v.agent),
+              agentBrand: v.agent?.brand || agentLabel(v.agent),
+              agentRawName: v.agent?.name || null,
               agentVersion: v.agent?.version || null,
               agentSurface: v.agent?.surface || null,
               agentWorkspace: v.agent?.workspace || null,
               agentWorkspaceKind: v.agent?.workspaceKind || null,
+              agentWorkspacePath: v.agent?.workspacePath || null,
+              agentGitRepo: v.agent?.gitRepo || null,
+              agentGitBranch: v.agent?.gitBranch || null,
+              agentGitWorktree: v.agent?.gitWorktree || null,
               agentSession: v.agent?.session || null,
               // 现在正在驱动这个会话的子任务（页级的归属在每一行的 openedBy 上，
               // 由 ...t 一并带过去）。两者都要：卡头回答「这会儿是谁在动」，
               // 页上那一份回答「这页当初是谁开的」
               agentTask: v.agent?.task || null,
               agentTaskType: v.agent?.taskType || null,
+              agentSources: v.agent?.sources || null,
               // 客户端自报的原文：只进 tooltip，用来回答「怎么显示成这样」
               agentReported: v.agent?.title || v.agent?.name || null,
               // 弹窗卡片的色点要跟标签条上那个胶囊的颜色对得上——包括状态抢色的时候

@@ -363,6 +363,21 @@ let colorCursor = 0;
  * 真正要活过回收的是会话对象上的那份副本（跟着 persist 落 storage.session）——
  * 会话休眠期间一次调用都没有，全靠它才说得出「这一组当初是谁开的」。
  */
+const VALID_SURFACES = new Set(["cli", "app", "ide", "web"]);
+function sanitizeSources(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  let n = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (n >= 8) break;
+    if (typeof k !== "string" || !k.trim() || k.length > 32) continue;
+    if (typeof v !== "string" || !v.trim()) continue;
+    out[k.trim()] = v.trim().slice(0, 40);
+    n++;
+  }
+  return n > 0 ? out : null;
+}
+
 const agentBySid = new Map();
 function noteAgent(sid, agent) {
   if (!agent || typeof agent !== "object") return; // 没报家门的客户端：保留上一次记下的，别抹掉
@@ -372,10 +387,14 @@ function noteAgent(sid, agent) {
     title: str(agent.title, 40),
     version: str(agent.version, 20),
     brand: str(agent.brand, 40),
-    // 形态只认这两个值：别的一律当没报，宁可不显示形态也不显示一个看不懂的词
-    surface: agent.surface === "cli" || agent.surface === "app" ? agent.surface : null,
+    // 形态只认规范枚举值：别的一律当没报，宁可不显示形态也不显示一个看不懂的词
+    surface: VALID_SURFACES.has(agent.surface) ? agent.surface : null,
     workspace: str(agent.workspace, 40),
     workspaceKind: agent.workspaceKind === "git" || agent.workspaceKind === "dir" ? agent.workspaceKind : null,
+    workspacePath: str(agent.workspacePath, 240),
+    gitRepo: str(agent.gitRepo, 40),
+    gitBranch: str(agent.gitBranch, 40),
+    gitWorktree: str(agent.gitWorktree, 40),
     // 会话名只进不退：server 重启后的头几帧可能还没读到标题，不该把已经显示
     // 出来的名字抹掉。改名是新值非空，照常覆盖。SW 被回收后 agentBySid 是空的，
     // 上一个名字在会话对象的持久化副本里
@@ -386,9 +405,10 @@ function noteAgent(sid, agent) {
     // 说了算，缺这个键的帧（server 的 agent-update 心跳、老版本 server）保留上一次的值。
     task: "task" in agent ? str(agent.task, 60) : agentBySid.get(sid)?.task || null,
     taskType: "task" in agent ? str(agent.taskType, 40) : agentBySid.get(sid)?.taskType || null,
+    sources: sanitizeSources(agent.sources),
   };
   // 一段身份都没有的帧不算「报了家门」——它连不上任何显示，记下来只会把上一次覆盖掉
-  if (!a.brand && !a.name && !a.title && !a.workspace && !a.session && !a.task) return;
+  if (!a.brand && !a.name && !a.title && !a.workspace && !a.gitRepo && !a.gitBranch && !a.surface && !a.session && !a.task) return;
   agentBySid.set(sid, a);
   const s = sessions.get(sid);
   if (s) s.agent = a;
@@ -607,11 +627,31 @@ function groupLedgerWrite(gid, agent, sid, label) {
 function agentLedgerShape(a) {
   if (!a || typeof a !== "object") return null;
   const v = {};
-  if (a.brand || a.title || a.name) v.brand = String(a.brand || a.title || a.name).slice(0, 40);
-  if (a.surface === "cli" || a.surface === "app") v.surface = a.surface;
-  if (a.workspace) v.workspace = String(a.workspace).slice(0, 40);
+  const str = (x, max) => (typeof x === "string" && x.trim() ? x.trim().slice(0, max) : null);
+  const brand = str(a.brand || a.title || a.name, 40);
+  if (brand) v.brand = brand;
+  const name = str(a.name, 40);
+  if (name) v.name = name;
+  const title = str(a.title, 40);
+  if (title) v.title = title;
+  const version = str(a.version, 20);
+  if (version) v.version = version;
+  if (VALID_SURFACES.has(a.surface)) v.surface = a.surface;
+  const workspace = str(a.workspace, 40);
+  if (workspace) v.workspace = workspace;
   if (a.workspaceKind === "git" || a.workspaceKind === "dir") v.workspaceKind = a.workspaceKind;
-  if (a.session) v.session = String(a.session).slice(0, 60);
+  const workspacePath = str(a.workspacePath, 240);
+  if (workspacePath) v.workspacePath = workspacePath;
+  const gitRepo = str(a.gitRepo, 40);
+  if (gitRepo) v.gitRepo = gitRepo;
+  const gitBranch = str(a.gitBranch, 40);
+  if (gitBranch) v.gitBranch = gitBranch;
+  const gitWorktree = str(a.gitWorktree, 40);
+  if (gitWorktree) v.gitWorktree = gitWorktree;
+  const session = str(a.session, 60);
+  if (session) v.session = session;
+  const sources = sanitizeSources(a.sources);
+  if (sources) v.sources = sources;
   return Object.keys(v).length ? v : null;
 }
 /*

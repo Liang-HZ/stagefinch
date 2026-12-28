@@ -14,7 +14,7 @@ import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { getToken, bridgeEndpoint, handshakeNonce, handshakeProof, timingSafeEqualStr } from "../mcp/token.mjs";
 import { diagnoseBridgeOffline, readSanitizedHostLogTail, STORE_EXT_ID, UNPACKED_EXT_ID, STORE_URL } from "../mcp/bridge-diag.mjs";
 
@@ -58,14 +58,14 @@ const modernMeta = (version = "2026-07-28", extra = {}) => ({
  * 不许再回包」这两条断言，看的正是「有没有多出一帧 / 少了一帧」，按 id 配对的 rpc()
  * 天生看不见它们。
  */
-function startServer(name, env = {}) {
+function startServer(name, env = {}, extraArgs = []) {
   const dir = path.join(TMP, name);
   fs.mkdirSync(dir, { recursive: true });
   const sock = path.join(dir, "t.sock");
   // 令牌跟着 socket 所在目录走（见 mcp/token.mjs），所以每个 server 一份，
   // 而且绝不会碰到用户真实的 ~/.stagefinch/token
   const token = getToken(dir);
-  const p = spawn(process.execPath, [path.join(ROOT, "mcp", "server.mjs")], {
+  const p = spawn(process.execPath, [path.join(ROOT, "mcp", "server.mjs"), ...extraArgs], {
     env: {
       ...process.env,
       STAGEFINCH_SOCK: sock,
@@ -1860,6 +1860,350 @@ if (process.platform !== "win32") {
   }
 } else {
   console.log("  \x1b[90m·\x1b[0m Windows 使用命名管道无 Unix 104B 上限，跳过 EINVAL 路径过长用例");
+}
+
+// =====================================================================
+// 19. 通用多层身份协议：roots/list、CLI 身份标志、显式自报与 browser_status.identity
+// =====================================================================
+console.log("\n\x1b[1m19. 通用多层身份协议（roots/list、CLI flags、self-report、browser_status.identity）\x1b[0m");
+{
+  // 19a. Legacy 模式：capabilities.roots 触发 roots/list + JSON-RPC 响应分发 + list_changed 刷新 + agent-update
+  const sRoots = startServer("roots-legacy", { STAGEFINCH_NO_UPDATE_NOTIFIER: "1" });
+  const initR = await sRoots.rpc("initialize", {
+    protocolVersion: "2025-11-25",
+    capabilities: { roots: { listChanged: true } },
+    clientInfo: { name: "gemini-stagefinch-0e9bc4-client", version: "1.0.0" },
+  });
+  check(
+    "INSTRUCTIONS 包含可选身份自报提示（严格可选措辞）",
+    typeof initR.result?.instructions === "string" &&
+      /optional/i.test(initR.result.instructions) &&
+      initR.result.instructions.includes("browser_set_label"),
+    String(initR.result?.instructions || "").slice(-220)
+  );
+  sRoots.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  check(
+    "legacy + capabilities.roots 收到 notifications/initialized 后发出 roots/list 请求",
+    await until(() => sRoots.frames.some((f) => f.method === "roots/list" && f.id !== undefined), 2000),
+    JSON.stringify(sRoots.frames.slice(-3))
+  );
+  const firstRootReq = sRoots.frames.find((f) => f.method === "roots/list");
+  // 回复指向当前真实 git 仓库 ROOT 的 file:// URI（跨平台位于 tmpdir 外）
+  const beforeResp = sRoots.frames.length;
+  sRoots.send({
+    jsonrpc: "2.0",
+    id: firstRootReq.id,
+    result: { roots: [{ uri: pathToFileURL(ROOT).href, name: "stagefinch-root" }] },
+  });
+  // 顺带发一条未知 id 的迟到/孤儿响应：服务端绝不该回 -32601/-32603
+  sRoots.send({ jsonrpc: "2.0", id: "sf-req-late-999", result: { roots: [] } });
+  await sleep(150);
+  check(
+    "客户端 JSON-RPC 响应被分发器吸收（无 -32601/-32603 错误回包）",
+    sRoots.frames.length === beforeResp && !sRoots.frames.some((f) => f.error),
+    JSON.stringify(sRoots.frames.slice(beforeResp))
+  );
+
+  const hRoots = fakeHost(sRoots.sock, sRoots.token, {
+    status: () => ({ connected: true, label: "Roots Task", tabs: [] }),
+  });
+  await until(() => sockUp(sRoots.sock));
+  await sleep(100);
+  const stRoots = await sRoots.rpc("tools/call", { name: "browser_status", arguments: {} });
+  const stRootsJson = JSON.parse(stRoots.result?.content?.[0]?.text || "{}");
+  const rootCallFrame = hRoots.seen.find((f) => f.type === "call" && f.tool === "status");
+  check(
+    "roots/list 解析结果进入 call.agent（workspace + gitRepo + gitBranch + 归一化品牌）",
+    rootCallFrame?.agent?.workspace === path.basename(ROOT) &&
+      rootCallFrame?.agent?.workspaceKind === "git" &&
+      rootCallFrame?.agent?.gitRepo === path.basename(ROOT) &&
+      typeof rootCallFrame?.agent?.gitBranch === "string" &&
+      rootCallFrame.agent.gitBranch.length > 0 &&
+      rootCallFrame?.agent?.brand === "Gemini App" &&
+      rootCallFrame?.agent?.name === "gemini-stagefinch-0e9bc4-client",
+    JSON.stringify(rootCallFrame?.agent)
+  );
+  check(
+    "browser_status 返回结构化 identity 对象（含 taskLabel 与 sources）",
+    stRootsJson?.identity?.clientDisplayName === "Gemini App" &&
+      stRootsJson?.identity?.clientRawId === "gemini-stagefinch-0e9bc4-client" &&
+      stRootsJson?.identity?.workspaceName === path.basename(ROOT) &&
+      stRootsJson?.identity?.gitRepo === path.basename(ROOT) &&
+      stRootsJson?.identity?.taskLabel === "Roots Task" &&
+      typeof stRootsJson?.identity?.sources === "object",
+    JSON.stringify(stRootsJson?.identity)
+  );
+
+  // notifications/roots/list_changed 触发重查并推 agent-update
+  const reqCountBefore = sRoots.frames.filter((f) => f.method === "roots/list").length;
+  sRoots.send({ jsonrpc: "2.0", method: "notifications/roots/list_changed" });
+  sRoots.send({ jsonrpc: "2.0", method: "notifications/roots/list_changed" }); // 连续触发应防抖合并
+  check(
+    "notifications/roots/list_changed 重新发出 roots/list 请求",
+    await until(() => sRoots.frames.filter((f) => f.method === "roots/list").length > reqCountBefore, 2000),
+    `count=${sRoots.frames.filter((f) => f.method === "roots/list").length}`
+  );
+  const secondRootReq = sRoots.frames.filter((f) => f.method === "roots/list").slice(-1)[0];
+  sRoots.send({
+    jsonrpc: "2.0",
+    id: secondRootReq.id,
+    result: { roots: [{ uri: "custom://virtual-workspace", name: "switched-ws" }] },
+  });
+  check(
+    "roots/list 变更后向桥接推送 agent-update（workspace 更新为 switched-ws，且不带 task 键）",
+    await until(
+      () =>
+        hRoots.seen.some(
+          (f) => f.type === "agent-update" && f.agent?.workspace === "switched-ws" && !("task" in (f.agent || {}))
+        ),
+      2000
+    ),
+    JSON.stringify(hRoots.seen.filter((f) => f.type === "agent-update").slice(-2))
+  );
+  hRoots.c.destroy();
+  sRoots.p.kill();
+
+  // 19b. 客户端跳过 notifications/initialized 时，50ms 兜底定时器仍触发 roots/list
+  const sFallback = startServer("roots-fallback", { STAGEFINCH_NO_UPDATE_NOTIFIER: "1" });
+  await sFallback.rpc("initialize", {
+    protocolVersion: "2025-11-25",
+    capabilities: { roots: {} },
+    clientInfo: { name: "proto-test", version: "1.0.0" },
+  });
+  check(
+    "客户端未发 notifications/initialized 时，50ms 兜底触发单次 roots/list",
+    await until(() => sFallback.frames.filter((f) => f.method === "roots/list").length === 1, 1000),
+    JSON.stringify(sFallback.frames.filter((f) => f.method === "roots/list"))
+  );
+  sFallback.p.kill();
+
+  // 19c. 无状态 2026-07-28 模式绝不发 roots/list
+  const sStateless = startServer("roots-stateless", { STAGEFINCH_NO_UPDATE_NOTIFIER: "1" });
+  const statelessMeta = modernMeta("2026-07-28", {
+    "io.modelcontextprotocol/clientCapabilities": { roots: { listChanged: true } },
+  });
+  await sStateless.rpc("server/discover", { _meta: statelessMeta });
+  await sStateless.rpc("tools/list", { _meta: statelessMeta });
+  sStateless.send({ jsonrpc: "2.0", method: "notifications/roots/list_changed", params: { _meta: statelessMeta } });
+  await sleep(250);
+  check(
+    "无状态 2026-07-28 模式绝不向客户端发 roots/list 请求",
+    !sStateless.frames.some((f) => f.method === "roots/list"),
+    JSON.stringify(sStateless.frames.filter((f) => f.method === "roots/list"))
+  );
+  sStateless.p.kill();
+
+  // 19d. CLI 身份标志（--flag value 与 --flag=value 混用，且压过环境变量）
+  const sCli = startServer(
+    "cli-flags",
+    {
+      STAGEFINCH_NO_UPDATE_NOTIFIER: "1",
+      STAGEFINCH_CLIENT_NAME: "EnvClientShouldBeOverridden",
+      STAGEFINCH_CLIENT_SURFACE: "cli",
+    },
+    [
+      "--client-name",
+      "Custom IDE",
+      "--client-surface=ide",
+      "--workspace",
+      "payments-core",
+      "--git-branch=feat/oauth",
+      "--session-title",
+      "Investigate OAuth redirect",
+    ]
+  );
+  await sCli.rpc("initialize", {
+    protocolVersion: "2025-11-25",
+    capabilities: {},
+    clientInfo: { name: "generic-client", version: "0.1.0" },
+  });
+  const hCli = fakeHost(sCli.sock, sCli.token, {
+    status: () => ({ connected: true, label: "OAuth Check", tabs: [] }),
+  });
+  await until(() => sockUp(sCli.sock));
+  await sleep(100);
+  const stCli = await sCli.rpc("tools/call", { name: "browser_status", arguments: {} });
+  const stCliJson = JSON.parse(stCli.result?.content?.[0]?.text || "{}");
+  const cliFrame = hCli.seen.find((f) => f.type === "call" && f.tool === "status");
+  check(
+    "CLI 身份标志覆盖 env 并进入 call.agent 与 browser_status.identity",
+    cliFrame?.agent?.brand === "Custom IDE" &&
+      cliFrame?.agent?.surface === "ide" &&
+      cliFrame?.agent?.workspace === "payments-core" &&
+      cliFrame?.agent?.gitBranch === "feat/oauth" &&
+      cliFrame?.agent?.session === "Investigate OAuth redirect" &&
+      stCliJson?.identity?.clientDisplayName === "Custom IDE" &&
+      stCliJson?.identity?.surface === "ide" &&
+      stCliJson?.identity?.workspaceName === "payments-core" &&
+      stCliJson?.identity?.gitBranch === "feat/oauth" &&
+      stCliJson?.identity?.sessionTitle === "Investigate OAuth redirect" &&
+      stCliJson?.identity?.taskLabel === "OAuth Check",
+    JSON.stringify({ agent: cliFrame?.agent, identity: stCliJson?.identity })
+  );
+  hCli.c.destroy();
+  sCli.p.kill();
+
+  // 19e. 显式自报：browser_set_label（空校验 / 仅身份 / 局部 patch 合并 / 组合 label+身份 / per-sid 隔离）+ browser_new_tab
+  const sSelf = startServer("self-report", { STAGEFINCH_NO_UPDATE_NOTIFIER: "1", STAGEFINCH_LANG: "en" });
+  await sSelf.rpc("initialize", {
+    protocolVersion: "2025-11-25",
+    capabilities: {},
+    clientInfo: { name: "proto-test", version: "1.0.0" },
+  });
+  const hSelf = fakeHost(sSelf.sock, sSelf.token, {
+    status: () => ({ connected: true, label: "Checkout Flow", tabs: [] }),
+    set_label: (m) => ({ session: m.session, label: m.args?.label || null, state: "running", groupId: 7 }),
+    new_tab: (m) => ({ tabId: 42, url: m.args?.url || "about:blank", title: "Example", label: m.args?.label || null }),
+  });
+  await until(() => sockUp(sSelf.sock));
+  await sleep(100);
+
+  // 空载荷与非法 surface 报错
+  const rEmpty = await sSelf.rpc("tools/call", { name: "browser_set_label", arguments: {} });
+  check(
+    "browser_set_label 空载荷返回 isError:true",
+    rEmpty.result?.isError === true && /at least one of/i.test(rEmpty.result?.content?.[0]?.text || ""),
+    JSON.stringify(rEmpty.result)
+  );
+  const rBadSurf = await sSelf.rpc("tools/call", { name: "browser_set_label", arguments: { surface: "toaster" } });
+  check(
+    "browser_set_label 非法 surface 返回 isError:true",
+    rBadSurf.result?.isError === true && /surface/i.test(rBadSurf.result?.content?.[0]?.text || ""),
+    JSON.stringify(rBadSurf.result)
+  );
+
+  // 仅身份自报（无 label）：不向扩展发缺 label 的 set_label call，直接推 agent-update 并干净返回
+  const beforeIdOnly = hSelf.seen.length;
+  const rIdOnly = await sSelf.rpc("tools/call", {
+    name: "browser_set_label",
+    arguments: {
+      client: "Self Agent",
+      surface: "web",
+      workspace: "shop-frontend",
+      branch: "main",
+      session: "Checkout Investigation",
+    },
+    _meta: { session_id: "sid-alpha" },
+  });
+  const idOnlyJson = JSON.parse(rIdOnly.result?.content?.[0]?.text || "{}");
+  check(
+    "browser_set_label 仅身份载荷无错返回且附带 identity",
+    rIdOnly.result?.isError === false &&
+      idOnlyJson?.identity?.clientDisplayName === "Self Agent" &&
+      idOnlyJson?.identity?.surface === "web" &&
+      idOnlyJson?.identity?.workspaceName === "shop-frontend" &&
+      idOnlyJson?.identity?.gitBranch === "main" &&
+      idOnlyJson?.identity?.sessionTitle === "Checkout Investigation",
+    JSON.stringify(idOnlyJson)
+  );
+  check(
+    "仅身份 browser_set_label 推送 agent-update 且不发空 label 的 set_label 调用帧",
+    (await until(
+      () =>
+        hSelf.seen
+          .slice(beforeIdOnly)
+          .some((f) => f.type === "agent-update" && f.session === "proto-self-report::sid-alpha" && f.agent?.brand === "Self Agent"),
+      1500
+    )) && !hSelf.seen.slice(beforeIdOnly).some((f) => f.type === "call" && f.tool === "set_label"),
+    JSON.stringify(hSelf.seen.slice(beforeIdOnly))
+  );
+
+  // 局部 patch 合并：只更新 session，绝不擦除先前的 client/surface/workspace/branch
+  const rPatch = await sSelf.rpc("tools/call", {
+    name: "browser_set_label",
+    arguments: { session: "Checkout Fix Verified" },
+    _meta: { session_id: "sid-alpha" },
+  });
+  const patchJson = JSON.parse(rPatch.result?.content?.[0]?.text || "{}");
+  check(
+    "browser_set_label 局部 patch 保留先前自报的 client/surface/workspace/branch",
+    rPatch.result?.isError === false &&
+      patchJson?.identity?.sessionTitle === "Checkout Fix Verified" &&
+      patchJson?.identity?.clientDisplayName === "Self Agent" &&
+      patchJson?.identity?.surface === "web" &&
+      patchJson?.identity?.workspaceName === "shop-frontend" &&
+      patchJson?.identity?.gitBranch === "main",
+    JSON.stringify(patchJson?.identity)
+  );
+
+  // 组合 label + identity：剥离 args 中的身份字段后发 set_label，同时 call.agent 带完整最新身份
+  const beforeCombo = hSelf.seen.length;
+  const rCombo = await sSelf.rpc("tools/call", {
+    name: "browser_set_label",
+    arguments: { label: "Checkout Flow", branch: "release/2.0" },
+    _meta: { session_id: "sid-alpha" },
+  });
+  const comboCall = hSelf.seen.slice(beforeCombo).find((f) => f.type === "call" && f.tool === "set_label");
+  check(
+    "browser_set_label 组合 label+identity：args 仅保留 label，call.agent 带合并后的 L1 身份",
+    rCombo.result?.isError === false &&
+      comboCall?.args?.label === "Checkout Flow" &&
+      !("branch" in (comboCall?.args || {})) &&
+      comboCall?.agent?.brand === "Self Agent" &&
+      comboCall?.agent?.session === "Checkout Fix Verified" &&
+      comboCall?.agent?.gitBranch === "release/2.0",
+    JSON.stringify({ args: comboCall?.args, agent: comboCall?.agent })
+  );
+
+  // per-sid 隔离：另一 sid-beta 调 browser_status 不应串到 sid-alpha 的自报
+  const stBeta = await sSelf.rpc("tools/call", {
+    name: "browser_status",
+    arguments: {},
+    _meta: { session_id: "sid-beta" },
+  });
+  const stBetaJson = JSON.parse(stBeta.result?.content?.[0]?.text || "{}");
+  check(
+    "per-sid 隔离：sid-beta 不受 sid-alpha 自报污染",
+    stBetaJson?.identity?.clientDisplayName !== "Self Agent" && stBetaJson?.identity?.sessionTitle !== "Checkout Fix Verified",
+    JSON.stringify(stBetaJson?.identity)
+  );
+
+  // browser_new_tab 可选身份自报字段
+  const beforeNewTab = hSelf.seen.length;
+  const rNewTab = await sSelf.rpc("tools/call", {
+    name: "browser_new_tab",
+    arguments: {
+      url: "https://example.com",
+      label: "Pricing Audit",
+      session: "Pricing Research",
+      workspace: "billing-service",
+      client: "Audit Bot",
+    },
+    _meta: { session_id: "sid-beta" },
+  });
+  const newTabCall = hSelf.seen.slice(beforeNewTab).find((f) => f.type === "call" && f.tool === "new_tab");
+  check(
+    "browser_new_tab 接收可选 session/workspace/client，剥离 args 并写入 call.agent",
+    rNewTab.result?.isError === false &&
+      newTabCall?.args?.url === "https://example.com" &&
+      newTabCall?.args?.label === "Pricing Audit" &&
+      !("session" in (newTabCall?.args || {})) &&
+      !("workspace" in (newTabCall?.args || {})) &&
+      !("client" in (newTabCall?.args || {})) &&
+      newTabCall?.agent?.brand === "Audit Bot" &&
+      newTabCall?.agent?.workspace === "billing-service" &&
+      newTabCall?.agent?.session === "Pricing Research",
+    JSON.stringify({ args: newTabCall?.args, agent: newTabCall?.agent })
+  );
+
+  // 随后 sid-beta 调 browser_status 读到已持久化的自报 identity
+  const stBetaAfter = await sSelf.rpc("tools/call", {
+    name: "browser_status",
+    arguments: {},
+    _meta: { session_id: "sid-beta" },
+  });
+  const stBetaAfterJson = JSON.parse(stBetaAfter.result?.content?.[0]?.text || "{}");
+  check(
+    "browser_new_tab 自报后，后续 browser_status.identity 保留该 sid 身份",
+    stBetaAfterJson?.identity?.clientDisplayName === "Audit Bot" &&
+      stBetaAfterJson?.identity?.workspaceName === "billing-service" &&
+      stBetaAfterJson?.identity?.sessionTitle === "Pricing Research" &&
+      stBetaAfterJson?.identity?.taskLabel === "Checkout Flow",
+    JSON.stringify(stBetaAfterJson?.identity)
+  );
+
+  hSelf.c.destroy();
+  sSelf.p.kill();
 }
 
 // =====================================================================

@@ -38,6 +38,11 @@ import {
   walkSurface,
   resolveClientPid,
   readWorkspace,
+  readWorkspaceDetails,
+  readEnvIdentity,
+  workspaceFromRoots,
+  normalizeClientInfo,
+  toStatusIdentity,
   readClientSessionFile,
   readHostSessionTitle,
   readWorkbuddySessionTitle,
@@ -59,7 +64,7 @@ import {
   procSource,
   exePathOf,
 } from "../mcp/agent-identity.mjs";
-import { isLauncherFor } from "../mcp/session-id.mjs";
+import { isLauncherFor, clientPid } from "../mcp/session-id.mjs";
 import { makeWinProcSource } from "../mcp/proc-win.mjs";
 
 // node:sqlite（Node 22.5+ 内置）：读库层走它，建库夹具同构；老 Node 上没有就是 null
@@ -2224,6 +2229,488 @@ console.log("\n\x1b[1mopencode：帧里只有 progressToken，靠「这一次调
   );
 
   fs.rmSync(home, { recursive: true, force: true });
+}
+
+console.log("\n\x1b[1mnormalizeClientInfo：封闭精确映射表 + Gemini App 协议信封\x1b[0m");
+{
+  const expectedMap = [
+    ["antigravity", "Antigravity", "app", true],
+    ["antigravity-client", "Antigravity", "app", true],
+    ["cursor-vscode", "Cursor", "ide", true],
+    ["cursor", "Cursor", "ide", true],
+    ["gemini-cli", "Gemini CLI", "cli", false],
+    ["codex-mcp-client", "Codex", "cli", true],
+    ["codex-cli", "Codex", "cli", true],
+    ["codex", "Codex", "cli", true],
+    ["claude-code", "Claude Code", null, false],
+    ["claude-ai", "Claude", "app", false],
+    ["claude-desktop", "Claude", "app", false],
+    ["opencode", "OpenCode", null, false],
+    ["dsh-mcp-client", "DeepSeek Harness", null, true],
+    ["dsh", "DeepSeek Harness", null, true],
+    ["kimi-cli", "Kimi", "cli", false],
+    ["kimi", "Kimi", "cli", false],
+    ["stepcode", "StepCode", "app", false],
+    ["minimax-code", "MiniMax Code", "app", false],
+    ["windsurf", "Windsurf", "ide", true],
+    ["windsurf-client", "Windsurf", "ide", true],
+    ["zed", "Zed", "ide", false],
+    ["vscode", "VS Code", "ide", true],
+    ["visual-studio-code", "VS Code", "ide", true],
+    ["github-copilot", "VS Code", "ide", true],
+    ["cline", "Cline", "ide", false],
+    ["roo-code", "Roo Code", "ide", false],
+    ["goose", "Goose", null, false],
+    ["continue", "Continue", "ide", false],
+  ];
+  for (const [id, brand, surface, stripVersion] of expectedMap) {
+    const r = normalizeClientInfo({ name: id });
+    check(
+      `normalizeClientInfo(${id}) → ${brand}`,
+      r?.brand === brand && r?.surface === surface && r?.stripVersion === stripVersion && r?.source === "client-info-map",
+      JSON.stringify(r)
+    );
+  }
+  const ciUpper = normalizeClientInfo({ name: "  Antigravity-Client " });
+  check("normalizeClientInfo 大小写不敏感且去空白", ciUpper?.brand === "Antigravity" && ciUpper?.surface === "app" && ciUpper?.stripVersion === true);
+
+  const gem = normalizeClientInfo({ name: "gemini-stagefinch-0e9bc4-client", version: "1.0.0" });
+  check(
+    "Gemini App 协议信封 gemini-stagefinch-0e9bc4-client → Gemini App",
+    gem?.brand === "Gemini App" && gem?.surface === "app" && gem?.stripVersion === true && gem?.source === "client-info-pattern",
+    JSON.stringify(gem)
+  );
+  const gemLong = normalizeClientInfo({ name: "gemini-custom_server.prod-0123456789abcdef-client" });
+  check("超 40 字符的 Gemini App 协议信封照样命中", gemLong?.brand === "Gemini App" && gemLong?.source === "client-info-pattern", JSON.stringify(gemLong));
+  check("非映射且非信封返回 null", normalizeClientInfo({ name: "mcphost" }) === null && normalizeClientInfo({ name: "gemini-client" }) === null && normalizeClientInfo(null) === null);
+  check(
+    "informativeName 保持 cursor-vscode 兼容，但过滤 gemini-*-client",
+    informativeName("cursor-vscode") === "cursor-vscode" &&
+      informativeName("gemini-stagefinch-0e9bc4-client") === null &&
+      informativeName("gemini-custom_server.prod-0123456789abcdef-client") === null
+  );
+}
+
+console.log("\n\x1b[1mreadWorkspaceDetails：零子进程提取 git 仓名、分支与 linked worktree\x1b[0m");
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aic-wsd-"));
+  const home = path.join(tmp, "home");
+  fs.mkdirSync(home, { recursive: true });
+
+  // 1. 普通 git 仓库 + 分支
+  const repo = path.join(home, "repos", "stagefinch");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(repo, "mcp", "sub"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".git", "HEAD"), "ref: refs/heads/feat/identity-v2\n");
+  const dRepo = readWorkspaceDetails(path.join(repo, "mcp", "sub"), { home, tmp: "/nope" });
+  check(
+    "普通 git 仓子目录：提取仓库名、分支与根路径",
+    dRepo?.name === "stagefinch" &&
+      dRepo?.kind === "git" &&
+      dRepo?.path === repo &&
+      dRepo?.gitRepo === "stagefinch" &&
+      dRepo?.gitBranch === "feat/identity-v2" &&
+      dRepo?.gitWorktree === null,
+    JSON.stringify(dRepo)
+  );
+
+  // 2. detached HEAD（40 位 hex SHA → @<7hex>）
+  const detached = path.join(home, "repos", "detached-repo");
+  fs.mkdirSync(path.join(detached, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(detached, ".git", "HEAD"), "0123456789abcdef0123456789abcdef01234567\n");
+  const dDet = readWorkspaceDetails(detached, { home, tmp: "/nope" });
+  check("detached HEAD 提取为 @<7hex>", dDet?.gitRepo === "detached-repo" && dDet?.gitBranch === "@0123456", JSON.stringify(dDet));
+
+  // 3. linked worktree（.git 文件 + commondir → 还原主仓名 + worktree 名 + 分支）
+  const wtAdmin = path.join(repo, ".git", "worktrees", "agent-wt-42");
+  fs.mkdirSync(wtAdmin, { recursive: true });
+  fs.writeFileSync(path.join(wtAdmin, "commondir"), "../..\n");
+  fs.writeFileSync(path.join(wtAdmin, "HEAD"), "ref: refs/heads/fix/worktree-id\n");
+  const wtDir = path.join(repo, ".claude", "worktrees", "agent-wt-42");
+  fs.mkdirSync(path.join(wtDir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(wtDir, ".git"), `gitdir: ${wtAdmin}\n`);
+  const dWt = readWorkspaceDetails(path.join(wtDir, "src"), { home, tmp: "/nope" });
+  check(
+    "linked worktree 通过 commondir 还原主仓名、worktree 名与分支",
+    dWt?.name === "stagefinch" &&
+      dWt?.kind === "git" &&
+      dWt?.path === wtDir &&
+      dWt?.gitRepo === "stagefinch" &&
+      dWt?.gitWorktree === "agent-wt-42" &&
+      dWt?.gitBranch === "fix/worktree-id",
+    JSON.stringify(dWt)
+  );
+
+  // 4. 子模块（无 commondir）仍报子模块自身名字
+  const sub = path.join(repo, "vendor", "libbar");
+  const subGit = path.join(repo, ".git", "modules", "libbar");
+  fs.mkdirSync(sub, { recursive: true });
+  fs.mkdirSync(subGit, { recursive: true });
+  fs.writeFileSync(path.join(subGit, "HEAD"), "ref: refs/heads/main\n");
+  fs.writeFileSync(path.join(sub, ".git"), "gitdir: ../../.git/modules/libbar\n");
+  const dSub = readWorkspaceDetails(sub, { home, tmp: "/nope" });
+  check("子模块（无 commondir）报子模块自身名与分支", dSub?.name === "libbar" && dSub?.gitRepo === "libbar" && dSub?.gitWorktree === null && dSub?.gitBranch === "main", JSON.stringify(dSub));
+
+  // 5. 普通非 git 目录
+  const plain = path.join(home, "notes-proj");
+  fs.mkdirSync(plain, { recursive: true });
+  const dPlain = readWorkspaceDetails(plain, { home, tmp: "/nope" });
+  check(
+    "普通目录：kind=dir，git 字段全 null",
+    dPlain?.name === "notes-proj" && dPlain?.kind === "dir" && dPlain?.path === plain && dPlain?.gitRepo === null && dPlain?.gitBranch === null && dPlain?.gitWorktree === null,
+    JSON.stringify(dPlain)
+  );
+
+  // 6. 噪音目录排除
+  const scratch = path.join(home, ".gemini", "antigravity", "brain", "conv-1", "scratch");
+  fs.mkdirSync(scratch, { recursive: true });
+  check("噪音排除：/ 返回 null", readWorkspaceDetails("/", { home, tmp: "/nope" }) === null);
+  check("噪音排除：$HOME 返回 null", readWorkspaceDetails(home, { home, tmp: "/nope" }) === null);
+  check("噪音排除：隐藏非 git scratch 目录返回 null", readWorkspaceDetails(scratch, { home, tmp: "/nope" }) === null);
+  check("噪音排除：tmpdir 下返回 null", readWorkspaceDetails(path.join(tmp, "scratch-tmp"), { home, tmp }) === null);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+console.log("\n\x1b[1mreadEnvIdentity：CLI 参数 > STAGEFINCH_* > AGENT_IN_CHROME_*\x1b[0m");
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aic-envid-"));
+  const home = path.join(tmp, "home");
+  const repo = path.join(home, "work", "demo-app");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".git", "HEAD"), "ref: refs/heads/develop\n");
+
+  check("无环境变量与 CLI 参数时返回 null", readEnvIdentity({}, {}) === null);
+
+  const legacy = readEnvIdentity(
+    {
+      AGENT_IN_CHROME_CLIENT_NAME: "Legacy Client",
+      AGENT_IN_CHROME_CLIENT_SURFACE: "IDE",
+      AGENT_IN_CHROME_WORKSPACE: "legacy-ws",
+      AGENT_IN_CHROME_GIT_BRANCH: "legacy-br",
+      AGENT_IN_CHROME_SESSION_TITLE: "Legacy Session",
+    },
+    {},
+    { home, tmp: "/nope" }
+  );
+  check(
+    "支持 AGENT_IN_CHROME_* 旧前缀回落",
+    legacy?.brand === "Legacy Client" &&
+      legacy?.surface === "ide" &&
+      legacy?.workspaceDetails?.name === "legacy-ws" &&
+      legacy?.workspaceDetails?.gitBranch === "legacy-br" &&
+      legacy?.session === "Legacy Session" &&
+      legacy?.sources?.brand === "env",
+    JSON.stringify(legacy)
+  );
+
+  const modern = readEnvIdentity(
+    {
+      AGENT_IN_CHROME_CLIENT_NAME: "Legacy Client",
+      STAGEFINCH_CLIENT_NAME: "Gemini App",
+      STAGEFINCH_CLIENT_SURFACE: "app",
+      STAGEFINCH_WORKSPACE: repo,
+      STAGEFINCH_SESSION_TITLE: "排查登录流程",
+    },
+    {},
+    { home, tmp: "/nope" }
+  );
+  check(
+    "STAGEFINCH_* 压过 AGENT_IN_CHROME_*，绝对路径工作区解析 git 详情",
+    modern?.brand === "Gemini App" &&
+      modern?.surface === "app" &&
+      modern?.workspaceDetails?.gitRepo === "demo-app" &&
+      modern?.workspaceDetails?.gitBranch === "develop" &&
+      modern?.session === "排查登录流程",
+    JSON.stringify(modern)
+  );
+
+  const cliWin = readEnvIdentity(
+    {
+      STAGEFINCH_CLIENT_NAME: "Env Client",
+      STAGEFINCH_CLIENT_SURFACE: "app",
+      STAGEFINCH_WORKSPACE: "env-ws",
+      STAGEFINCH_GIT_BRANCH: "env-br",
+      STAGEFINCH_SESSION_TITLE: "Env Title",
+    },
+    {
+      clientName: "CLI Client",
+      clientSurface: "web",
+      workspace: repo,
+      gitBranch: "override-br",
+      sessionTitle: "CLI Title",
+    },
+    { home, tmp: "/nope" }
+  );
+  check(
+    "CLI 参数压过 STAGEFINCH_*，且 sources 标记为 cli-flag",
+    cliWin?.brand === "CLI Client" &&
+      cliWin?.surface === "web" &&
+      cliWin?.workspaceDetails?.gitRepo === "demo-app" &&
+      cliWin?.workspaceDetails?.gitBranch === "override-br" &&
+      cliWin?.gitBranch === "override-br" &&
+      cliWin?.session === "CLI Title" &&
+      cliWin?.sources?.brand === "cli-flag" &&
+      cliWin?.sources?.surface === "cli-flag" &&
+      cliWin?.sources?.workspace === "cli-flag" &&
+      cliWin?.sources?.session === "cli-flag",
+    JSON.stringify(cliWin)
+  );
+
+  check(
+    "非法 surface 不被接受（封闭集合 app|cli|ide|web）",
+    readEnvIdentity({ STAGEFINCH_CLIENT_SURFACE: "terminal" }, {}) === null
+  );
+  check(
+    "噪音绝对路径作为 workspace 返回 null（不当作显式名字）",
+    readEnvIdentity({ STAGEFINCH_WORKSPACE: "/" }, {}, { home, tmp: "/nope" }) === null
+  );
+
+  // 回归：桌面客户端常以 cwd="/" 拉起 server，裸工作区名（如 "dev"/"tmp"）绝不相对 cwd 探盘
+  {
+    let statCalls = 0;
+    const allDirFs = {
+      statSync: () => {
+        statCalls++;
+        return { isDirectory: () => true, isFile: () => false };
+      },
+      existsSync: () => false,
+    };
+    const bareTmp = readEnvIdentity({ STAGEFINCH_WORKSPACE: "tmp" }, {}, { fs: allDirFs, home, tmp: "/tmp" });
+    check(
+      "裸工作区名 tmp 不探盘、不被 tmpdir 过滤（返回显式名字且 path=null）",
+      bareTmp?.workspaceDetails?.name === "tmp" && bareTmp?.workspaceDetails?.path === null && statCalls === 0,
+      `${JSON.stringify(bareTmp)} statCalls=${statCalls}`
+    );
+    const bareDev = composeAgent(null, null, null, { selfReport: { workspace: "dev" }, fs: allDirFs, home, tmp: "/tmp" });
+    check(
+      "selfReport 裸工作区名 dev 不绑定系统 /dev（返回显式名字且 workspacePath=null）",
+      bareDev?.workspace === "dev" && bareDev?.workspacePath === null && statCalls === 0,
+      `${JSON.stringify(bareDev)} statCalls=${statCalls}`
+    );
+  }
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+console.log("\n\x1b[1mworkspaceFromRoots：MCP roots/list 解析与回落\x1b[0m");
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aic-roots-"));
+  const home = path.join(tmp, "home");
+  const repo = path.join(home, "My Projects", "demo repo");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".git", "HEAD"), "ref: refs/heads/release/1.0\n");
+
+  const encodedUri = `file://${repo.split(path.sep).map((s) => encodeURIComponent(s)).join("/")}`;
+  const ws = workspaceFromRoots(
+    [
+      { uri: "file:///", name: "ignored-root" },
+      { uri: encodedUri, name: "Fallback Name" },
+    ],
+    { home, tmp: "/nope" }
+  );
+  check(
+    "跳过噪音 URI，解码含空格的 file:// URI 并提取 git 详情",
+    ws?.name === "demo repo" && ws?.kind === "git" && ws?.path === repo && ws?.gitRepo === "demo repo" && ws?.gitBranch === "release/1.0",
+    JSON.stringify(ws)
+  );
+
+  const fb = workspaceFromRoots([{ uri: "https://example.com/project", name: "Cloud Workspace" }], { home, tmp: "/nope" });
+  check(
+    "无有效 file:// URI 时回落到首个 root.name",
+    fb?.name === "Cloud Workspace" && fb?.kind === "dir" && fb?.path === null && fb?.gitRepo === null,
+    JSON.stringify(fb)
+  );
+
+  check("空 roots / 无效输入返回 null", workspaceFromRoots([]) === null && workspaceFromRoots(null) === null && workspaceFromRoots([{ uri: "file:///" }]) === null);
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+console.log("\n\x1b[1mcomposeAgent 多层优先级（L1 > L2 > L3 > L4）+ sources + toStatusIdentity\x1b[0m");
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aic-comp-"));
+  const home = path.join(tmp, "home");
+  const repoA = path.join(home, "repos", "repo-a");
+  const repoB = path.join(home, "repos", "repo-b");
+  fs.mkdirSync(path.join(repoA, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(repoB, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(repoA, ".git", "HEAD"), "ref: refs/heads/main\n");
+  fs.writeFileSync(path.join(repoB, ".git", "HEAD"), "ref: refs/heads/feat/self\n");
+
+  // 1. Gemini App（空 ps / 沙箱阻断）
+  const gemSandbox = composeAgent({ clientInfo: { name: "gemini-stagefinch-0e9bc4-client", version: "1.0.0" } });
+  check(
+    "Gemini App 空 ps → Gemini App / app / version=null / 保留原 clientInfo.name",
+    gemSandbox?.brand === "Gemini App" &&
+      gemSandbox?.surface === "app" &&
+      gemSandbox?.version === null &&
+      gemSandbox?.name === "gemini-stagefinch-0e9bc4-client" &&
+      gemSandbox?.sources?.brand === "client-info-pattern" &&
+      gemSandbox?.sources?.surface === "client-info-pattern",
+    JSON.stringify(gemSandbox)
+  );
+
+  // 2. Gemini App 进程链认到 Gemini.app → 归一为 Gemini App 且保留 Info.plist 版本
+  const fakeGemExec = (bin, args) => {
+    if (String(args[args.length - 1]).split(path.sep).join("/") === "/Applications/Gemini.app/Contents/Info.plist") return "1.159.5\n";
+    throw new Error("no plist");
+  };
+  const gemBundle = composeAgent({
+    clientInfo: { name: "gemini-stagefinch-0e9bc4-client", version: "1.0.0" },
+    chain: { brand: "Gemini", appDir: "/Applications/Gemini.app", surface: "app" },
+    exec: fakeGemExec,
+  });
+  check(
+    "Gemini.app + gemini-*-client → Gemini App 并保留 Info.plist 版本",
+    gemBundle?.brand === "Gemini App" && gemBundle?.version === "1.159.5" && gemBundle?.sources?.brand === "process-chain",
+    JSON.stringify(gemBundle)
+  );
+
+  // 3. Antigravity 空 ps
+  const agEmpty = composeAgent({ clientInfo: { name: "antigravity-client", version: "v1.0.0" } });
+  check(
+    "antigravity-client 空 ps → Antigravity / app / version=null",
+    agEmpty?.brand === "Antigravity" &&
+      agEmpty?.surface === "app" &&
+      agEmpty?.version === null &&
+      agEmpty?.sources?.brand === "client-info-map",
+    JSON.stringify(agEmpty)
+  );
+
+  // 4. 完整瀑布：L4 → L3 roots → L2 env/cli → L1 selfReport
+  const wsProc = readWorkspaceDetails(repoA, { home, tmp: "/nope" });
+  const wsRoots = { name: "roots-repo", kind: "git", path: "/r/roots-repo", gitRepo: "roots-repo", gitBranch: "roots-br", gitWorktree: null };
+  const envId = readEnvIdentity(
+    {
+      STAGEFINCH_CLIENT_NAME: "Env Brand",
+      STAGEFINCH_CLIENT_SURFACE: "ide",
+      STAGEFINCH_WORKSPACE: "env-workspace",
+      STAGEFINCH_GIT_BRANCH: "env-branch",
+      STAGEFINCH_SESSION_TITLE: "Env Session",
+    },
+    {},
+    { home, tmp: "/nope" }
+  );
+
+  // L3 roots 压过 L4 process cwd
+  const l3 = composeAgent({
+    clientInfo: { name: "opencode", version: "2.6.6" },
+    workspaceDetails: wsProc,
+    rootsWorkspace: wsRoots,
+    session: "Record Session",
+  });
+  check(
+    "L3 rootsWorkspace 压过 L4 process cwd，L4 session-record 保留",
+    l3?.brand === "OpenCode" &&
+      l3?.version === "2.6.6" &&
+      l3?.workspace === "roots-repo" &&
+      l3?.gitBranch === "roots-br" &&
+      l3?.session === "Record Session" &&
+      l3?.sources?.workspace === "mcp-roots" &&
+      l3?.sources?.session === "session-record",
+    JSON.stringify(l3)
+  );
+
+  // L2 env 压过 clientInfo.title / L3 roots / L4 session
+  const l2 = composeAgent({
+    clientInfo: { name: "claude-code", title: "Claude Code", version: "2.1.227" },
+    chain: { brand: "Claude", surface: "app" },
+    workspaceDetails: wsProc,
+    rootsWorkspace: wsRoots,
+    session: "Record Session",
+    envIdentity: envId,
+  });
+  check(
+    "L2 envIdentity 压过 clientInfo.title、进程链、roots 与会话记录",
+    l2?.brand === "Env Brand" &&
+      l2?.surface === "ide" &&
+      l2?.workspace === "env-workspace" &&
+      l2?.gitBranch === "env-branch" &&
+      l2?.session === "Env Session" &&
+      l2?.sources?.brand === "env" &&
+      l2?.sources?.surface === "env" &&
+      l2?.sources?.workspace === "env" &&
+      l2?.sources?.session === "env",
+    JSON.stringify(l2)
+  );
+
+  // L1 selfReport 压过 L2/L3/L4（含工作区路径自动解析 git 详情 + 分支覆盖）
+  const l1 = composeAgent({
+    clientInfo: { name: "gemini-stagefinch-0e9bc4-client", version: "1.0.0" },
+    chain: { brand: "Gemini", surface: "app" },
+    workspaceDetails: wsProc,
+    rootsWorkspace: wsRoots,
+    session: "Record Session",
+    envIdentity: envId,
+    selfReport: {
+      client: "Self Brand",
+      surface: "web",
+      workspace: repoB,
+      branch: "sr-override-br",
+      session: "Self Session",
+    },
+    home,
+    tmp: "/nope",
+  });
+  check(
+    "L1 selfReport 全面压过 L2/L3/L4，并从路径工作区提取 git 仓名与路径",
+    l1?.brand === "Self Brand" &&
+      l1?.surface === "web" &&
+      l1?.workspace === "repo-b" &&
+      l1?.workspaceKind === "git" &&
+      l1?.workspacePath === repoB &&
+      l1?.gitRepo === "repo-b" &&
+      l1?.gitBranch === "sr-override-br" &&
+      l1?.session === "Self Session" &&
+      l1?.sources?.brand === "self-report" &&
+      l1?.sources?.surface === "self-report" &&
+      l1?.sources?.workspace === "self-report" &&
+      l1?.sources?.session === "self-report",
+    JSON.stringify(l1)
+  );
+
+  // toStatusIdentity 结构化视图
+  const st = toStatusIdentity({ ...l1, task: "验证子任务" }, { taskLabel: "登录排查" });
+  check(
+    "toStatusIdentity 输出完整结构化字段",
+    st.clientDisplayName === "Self Brand" &&
+      st.clientRawId === "gemini-stagefinch-0e9bc4-client" &&
+      st.surface === "web" &&
+      st.version === null &&
+      st.workspaceName === "repo-b" &&
+      st.workspaceKind === "git" &&
+      st.workspacePath === repoB &&
+      st.gitRepo === "repo-b" &&
+      st.gitBranch === "sr-override-br" &&
+      st.gitWorktree === null &&
+      st.sessionTitle === "Self Session" &&
+      st.taskLabel === "登录排查" &&
+      st.subagentTask === "验证子任务" &&
+      st.sources?.brand === "self-report",
+    JSON.stringify(st)
+  );
+
+  const stEmpty = toStatusIdentity(null);
+  check(
+    "toStatusIdentity(null) 返回全 null 安全形状",
+    stEmpty.clientDisplayName === null && stEmpty.taskLabel === null && Object.keys(stEmpty.sources).length === 0,
+    JSON.stringify(stEmpty)
+  );
+
+  // clientPid maxHops=5（5 跳 macOS GUI 启动器链）
+  const hops5 = new Map([
+    [501, { ppid: 502, tty: "??", command: `/bin/sh ${SELF}` }],
+    [502, { ppid: 503, tty: "??", command: "/Users/u/.stagefinch/runtime/mcp-launcher.sh" }],
+    [503, { ppid: 504, tty: "??", command: `/usr/bin/env /Users/u/.stagefinch/runtime/mcp-launcher.sh` }],
+    [504, { ppid: 505, tty: "??", command: `/bin/zsh -c ${SELF}` }],
+    [505, { ppid: 506, tty: "??", command: `/Applications/Gemini.app/Contents/Helpers/launcher ${SELF}` }],
+    [506, { ppid: 1, tty: "??", command: "/Applications/Gemini.app/Contents/MacOS/Gemini" }],
+  ]);
+  const c5 = clientPid({ ppid: 501, self: SELF, info: (pid) => hops5.get(pid) || { ppid: null, command: "" } });
+  check("clientPid 默认 maxHops=5 可穿透 5 跳启动器直达客户端", c5.pid === 506 && c5.hops === 5, JSON.stringify(c5));
+  check("resolveClientPid 同步支持 5 跳启动器", resolveClientPid(501, hops5, SELF) === 506);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
 }
 
 console.log("\n\x1b[1m真机上跑一遍：不许抛，也不许卡住\x1b[0m");

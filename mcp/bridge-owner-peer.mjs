@@ -23,6 +23,7 @@ import { deriveSessionId, pruneClaims } from "./session-id.mjs";
 import {
   probeLocal,
   readSessionIdentity,
+  readEnvIdentity,
   composeAgent,
   procSource,
   readClaudeSubagent,
@@ -91,6 +92,7 @@ function createBridgeRuntime({
   cancelledError,
   onExtensionVersion,
   getConfig,
+  envIdentity,
 }) {
   /**
    * CLI 模式默认走另一条 socket，不和桌面那条共用。
@@ -1611,7 +1613,24 @@ function createBridgeRuntime({
   let CLIENT_INFO = null; // 客户端自报的原文
   // 本机取证的那几段：一个进程里不变，只算一次——sid 那边启动时已经要过了，直接用那一份
   let LOCAL_ID = LOCAL_ID_AT_START;
-  let AGENT_INFO = null; // 拼好、准备挂上帧的那个对象
+  // L2 环境变量 / CLI 显式身份（确定性契约）
+  const ENV_IDENTITY =
+    envIdentity !== undefined
+      ? envIdentity
+      : (() => {
+          try {
+            return typeof readEnvIdentity === "function" ? readEnvIdentity(process.env) : null;
+          } catch {
+            return null;
+          }
+        })();
+  // L3 MCP roots/list 解析出的工作区
+  let ROOTS_WORKSPACE = null;
+  // L1 每 sid 显式自报（局部 patch 合并，永不因更新单个字段而清空其余已报字段）
+  const SELF_REPORT_MAX_SIDS = 200;
+  const VALID_SURFACES = new Set(["app", "cli", "ide", "web"]);
+  const selfReports = new Map();
+  let AGENT_INFO = null; // 进程默认（无 sid 覆盖）的身份缓存
   /**
    * 会话标题是**对话开始之后**才生成的，而 server 常常在那之前就被拉起来了——只在
    * 握手时读一次的话，那一整个会话都显示不出名字。所以每帧临取，带一道 TTL 挡住
@@ -1703,25 +1722,78 @@ function createBridgeRuntime({
   // 活跃会话」走，归属瞬时分不出（两个会话同时活跃）不该让已显示的项目名闪没
   let lastWs = null;
 
-  function refreshAgentInfo({ force = false } = {}) {
-    if (!LOCAL_ID && !CLIENT_INFO) return null;
+  function sanitizeSelfReportPatch(patch) {
+    if (!patch || typeof patch !== "object") return null;
+    const out = {};
+    let any = false;
+    const take = (key, max) => {
+      if (typeof patch[key] !== "string") return;
+      const v = patch[key].trim();
+      if (!v) return;
+      out[key] = v.length > max ? v.slice(0, max) : v;
+      any = true;
+    };
+    take("client", 40);
+    take("workspace", 240);
+    take("branch", 40);
+    take("session", 60);
+    if (typeof patch.surface === "string") {
+      const s = patch.surface.trim().toLowerCase();
+      if (VALID_SURFACES.has(s)) {
+        out.surface = s;
+        any = true;
+      }
+    }
+    return any ? out : null;
+  }
+
+  function refreshBaseSessionIdentity({ force = false } = {}) {
+    if (!LOCAL_ID) return;
     const ttl = lastTitle ? TITLE_TTL_SETTLED_MS : TITLE_TTL_MS;
-    if (!force && AGENT_INFO && Date.now() - titleAt < ttl) return AGENT_INFO;
+    if (!force && titleAt > 0 && Date.now() - titleAt < ttl) return;
     titleAt = Date.now();
     try {
       const idn = readSessionIdentity(LOCAL_ID, { meta: LAST_META, tool: LAST_CALL?.tool, at: LAST_CALL?.at });
-      if (idn.title) lastTitle = idn.title;
-      if (idn.workspace) lastWs = { name: idn.workspace, kind: idn.workspaceKind };
+      if (idn?.title) lastTitle = idn.title;
+      if (idn?.workspace || idn?.workspaceDetails) {
+        lastWs = {
+          name: idn.workspace || idn.workspaceDetails?.name || null,
+          kind: idn.workspaceKind || idn.workspaceDetails?.kind || null,
+          details: idn.workspaceDetails || null,
+        };
+      }
     } catch {}
-    // 会话级工作区（会话日志里记的项目）比进程级的（我们被 spawn 时的 cwd）更接近
-    // 「这段对话开在哪」——有它就盖过去，没有就照旧
-    const localView = lastWs && LOCAL_ID ? { ...LOCAL_ID, workspace: lastWs.name, workspaceKind: lastWs.kind } : LOCAL_ID;
-    AGENT_INFO = composeAgent(CLIENT_INFO, localView, lastTitle);
-    return AGENT_INFO;
+  }
+
+  function composeAgentForSid(sid = null, { force = false } = {}) {
+    const key = sid || (_sessionId ?? null);
+    const selfReport = key ? selfReports.get(key) || null : null;
+    if (!LOCAL_ID && !CLIENT_INFO && !ENV_IDENTITY && !ROOTS_WORKSPACE && !selfReport) return null;
+    const ttl = lastTitle ? TITLE_TTL_SETTLED_MS : TITLE_TTL_MS;
+    const stale = force || titleAt === 0 || Date.now() - titleAt >= ttl;
+    if (stale) refreshBaseSessionIdentity({ force });
+    if (!selfReport && !stale && AGENT_INFO) return AGENT_INFO;
+    // 会话级工作区（会话日志里记的项目）通过 sessionWorkspace 传给 composeAgent，
+    // 既排在进程 cwd 之前，又保留 sources.workspace="session-record" 溯源。
+    const sessionWorkspace = lastWs
+      ? lastWs.details || { name: lastWs.name, kind: lastWs.kind }
+      : null;
+    const composed = composeAgent(CLIENT_INFO, LOCAL_ID, lastTitle, {
+      sessionWorkspace,
+      envIdentity: ENV_IDENTITY,
+      rootsWorkspace: ROOTS_WORKSPACE,
+      selfReport,
+    });
+    if (!selfReport) AGENT_INFO = composed;
+    return composed;
+  }
+
+  function refreshAgentInfo({ force = false, sid = null } = {}) {
+    return composeAgentForSid(sid, { force });
   }
 
   /**
-   * 这一帧要挂上去的身份 = 四段会话身份（进程级，带 TTL）+ 这一次调用的**发起者**。
+   * 这一帧要挂上去的身份 = 四段会话身份（按 sid 合成，带 L1/L2/L3/L4）+ 这一次调用的**发起者**。
    *
    * 后半段是每帧现算的，不能进 AGENT_INFO 的缓存：主会话和它派出去的 subagent 共用
    * 同一个 MCP 进程（Claude Code 不给 subagent 单独的 session_id，sidFor 因此回落成
@@ -1731,8 +1803,8 @@ function createBridgeRuntime({
    * 该不该更新，缺键意味着「这一帧不知道」（agent-update 心跳就是这样），带 null 才是
    * 「现在是主会话在发」。两者混同的话，子任务跑完之后卡片会一直顶着它的名字。
    */
-  function agentForFrame() {
-    const agent = refreshAgentInfo();
+  function agentForFrame(sid = null) {
+    const agent = composeAgentForSid(sid);
     let task = null;
     try {
       if (LOCAL_ID && LAST_TOOL_USE) task = readClaudeSubagent({ "claudecode/toolUseId": LAST_TOOL_USE }, LOCAL_ID);
@@ -1766,33 +1838,90 @@ function createBridgeRuntime({
     }, 0);
   }
 
-  // ---------------------------------------------- 会话名后到时，主动推给扩展
+  // ---------------------------------------------- 会话名/工作区/自报变化时，主动推给扩展
   //
-  // 身份挂在每一帧 call 上，但**标题往往在第一帧之后才生成**（对话开始后客户端才起名）。
-  // 靠「下一次工具调用把它带过去」有个洞：一次性任务开完标签页对话就闲下来了，再没有
-  // 下一帧，卡片上永远缺着会话名。所以标题一旦出现/变化，就用一帧 agent-update 把最新
-  // 身份推过去——只推给这个进程发过 call 的那些 sid（扩展不认识的 sid 推了也没意义）。
-  // 老扩展不认识这种帧，安全忽略（sw.js 对未知 type 一律 return）。
-  const AGENT_SIDS = new Set(); // 这个进程以哪些 sid 的名义发过 call 帧
-  let lastPushedTitle = null;
+  // 身份挂在每一帧 call 上，但**标题往往在第一帧之后才生成**（对话开始后客户端才起名），
+  // MCP roots/list 响应或显式 self-report 也可能随时更新。所以身份一旦出现/变化，就用
+  // 一帧 agent-update 把最新身份推过去（不带 task 键，避免覆盖子任务显示）。
+  const AGENT_SIDS = new Set(); // 这个进程以哪些 sid 的名义发过 call / self-report 帧
+  const lastPushedBySid = new Map(); // sid -> JSON 指纹（不含 task）
+
+  function emitAgentUpdateFrame(sid, agent, { profile = null } = {}) {
+    if (!sid || !agent) return false;
+    const frame = { type: "agent-update", session: sid, agent };
+    let sent = false;
+    try {
+      if (role === "owner") {
+        if (CDP_MODE) {
+          if (cdp) {
+            cdp.send(frame);
+            sent = true;
+          }
+        } else if (profile && hosts.get(profile)?.conn && !hosts.get(profile).conn.destroyed) {
+          sent = sendLine(hosts.get(profile).conn, frame);
+        } else {
+          routeSessionControlFrame(sid, frame, { matchPrefix: false });
+          sent = activeHosts({ includeProvisional: true }).length > 0;
+        }
+      } else if (upstream && !upstream.destroyed) {
+        sent = sendLine(upstream, frame); // 主那边原样转给扩展，同 session-end 那条路
+      }
+    } catch {}
+    if (sent) lastPushedBySid.set(sid, JSON.stringify(agent));
+    return sent;
+  }
+
+  function pushAgentUpdateForSid(sid, { force = false, profile = null } = {}) {
+    if (!sid) return false;
+    const agent = composeAgentForSid(sid, { force });
+    if (!agent) return false;
+    const fp = JSON.stringify(agent);
+    if (!force && lastPushedBySid.get(sid) === fp) return false;
+    return emitAgentUpdateFrame(sid, agent, { profile });
+  }
+
+  function noteSelfReport(sid, patch, { profile = null } = {}) {
+    const key = sid || getSessionId();
+    const clean = sanitizeSelfReportPatch(patch);
+    if (!clean) {
+      return { updated: false, selfReport: selfReports.get(key) || null, agent: composeAgentForSid(key) };
+    }
+    const prev = selfReports.get(key) || {};
+    const next = { ...prev, ...clean };
+    if (!selfReports.has(key) && selfReports.size >= SELF_REPORT_MAX_SIDS) {
+      selfReports.delete(selfReports.keys().next().value);
+    }
+    selfReports.set(key, next);
+    AGENT_SIDS.add(key);
+    const agent = composeAgentForSid(key, { force: true });
+    if (agent) emitAgentUpdateFrame(key, agent, { profile });
+    return { updated: true, selfReport: next, agent };
+  }
+
+  function setRootsWorkspace(ws) {
+    const next = ws && typeof ws === "object" ? ws : null;
+    if (JSON.stringify(ROOTS_WORKSPACE) === JSON.stringify(next)) return false;
+    ROOTS_WORKSPACE = next;
+    AGENT_INFO = null;
+    for (const sid of AGENT_SIDS) {
+      pushAgentUpdateForSid(sid, { force: false });
+    }
+    return true;
+  }
+
   function pushAgentUpdateIfChanged() {
     if (AGENT_SIDS.size === 0) return;
     // 这里的 force 不能去掉：改名（标题从 A 变成 B）只有真去读一次才发现得了，
     // 而热路径上的 TTL 已经拉到 60s（TITLE_TTL_SETTLED_MS）。于是同步扫盘的节奏由
     // 这条 20s 的心跳单独定，不再挂在每次工具调用上。
-    const agent = refreshAgentInfo({ force: true });
-    if (!agent || !agent.session || agent.session === lastPushedTitle) return;
-    lastPushedTitle = agent.session;
+    refreshBaseSessionIdentity({ force: true });
+    AGENT_INFO = null;
     for (const sid of AGENT_SIDS) {
-      const frame = { type: "agent-update", session: sid, agent };
-      try {
-        if (role === "owner") {
-          if (CDP_MODE) cdp && cdp.send(frame);
-          else routeSessionControlFrame(sid, frame, { matchPrefix: false });
-        } else if (upstream) {
-          sendLine(upstream, frame); // 主那边原样转给扩展，同 session-end 那条路
-        }
-      } catch {}
+      const agent = composeAgentForSid(sid);
+      if (!agent) continue;
+      const fp = JSON.stringify(agent);
+      if (lastPushedBySid.get(sid) === fp) continue;
+      emitAgentUpdateFrame(sid, agent);
     }
   }
   // 周期只给测试留了旋钮（e2e 等不起 20s），用户侧不是配置项
@@ -2071,9 +2200,12 @@ function createBridgeRuntime({
       }
     }
 
-    const agent = agentOpt !== undefined ? agentOpt : agentForFrame();
+    const agent = agentOpt !== undefined ? agentOpt : agentForFrame(sid);
     AGENT_SIDS.add(sid);
-    if (agent?.session) lastPushedTitle = agent.session;
+    if (agent) {
+      const { task: _t, taskType: _tt, ...base } = agent;
+      lastPushedBySid.set(sid, JSON.stringify(base));
+    }
 
     // 桌面模式 Owner：走权威确定性路由（不盲等，精准识别多配置聚合 / 失败关闭 / 单配置快路）
     if (!CDP_MODE && role === "owner") {
@@ -3598,6 +3730,9 @@ function createBridgeRuntime({
     notReadyMessage,
     waitForBridge,
     noteRpcMeta,
+    noteSelfReport,
+    setRootsWorkspace,
+    pushAgentUpdateForSid,
     refreshAgentInfo,
     agentForFrame,
     probeIdentityLater,

@@ -238,6 +238,13 @@ const TOOLS = [
         extensionLoadedAt: data?.extensionLoadedAt || runtimeHooks.toolLayerBootedAt(),
       },
       update: runtimeHooks.updateNotice.snapshot(),
+      ...(runtimeHooks.toStatusIdentity
+        ? {
+            identity: runtimeHooks.toStatusIdentity(ctx.agentInfo, {
+              taskLabel: typeof data?.label === "string" ? data.label : null,
+            }),
+          }
+        : {}),
       sessionOrigin: {
         from: ctx.sidFrom,
         mcpProcess: runtimeHooks.getSessionId(),
@@ -300,6 +307,9 @@ const TOOLS = [
       url: S.str("Omit for blank"),
       group: S.bool("Default true"),
       label: S.str("Task name (<=40 chars)"),
+      session: S.str("Session"),
+      workspace: S.str("Repo/path"),
+      client: S.str("Client"),
       waitUntil: WAIT_UNTIL_PROP,
       settleMs: S.num(SETTLE_MS_DESC),
       snapshot: SNAP_PROP,
@@ -309,8 +319,16 @@ const TOOLS = [
   },
   {
     name: "browser_set_label",
-    description: "Name this session's tab group after the current task.",
-    inputSchema: obj({ label: S.str("<=40 chars"), profile: PROFILE_PROP }, ["label"]),
+    description: "Set task label and/or session context (session/workspace/client).",
+    inputSchema: obj({
+      label: S.str("<=40 chars"),
+      session: S.str("Session"),
+      workspace: S.str("Repo/path"),
+      branch: S.str("Branch"),
+      client: S.str("Client"),
+      surface: { type: "string", enum: ["app", "cli", "ide", "web"] },
+      profile: PROFILE_PROP,
+    }),
     tool: "set_label",
   },
   {
@@ -1120,6 +1138,8 @@ const INSTRUCTIONS = [
   "7. Workflow: pass `snapshot:\"compact\"` on actions (`new_tab`/`click`/`set`/`navigate`) to read",
   "   the updated page in the same call. Use `browser_batch` for multi-step flows, and prefer",
   "   `browser_find`/`browser_set`/`browser_fetch` over `browser_eval`.",
+  "8. Identity (optional): when supported by your tool schema, you may pass `session`, `workspace`, or",
+  "   `client` on `browser_set_label` (or `browser_new_tab`) so Stagefinch displays clean context.",
 ].join("\n");
 
 let devToolsRegistered = false;

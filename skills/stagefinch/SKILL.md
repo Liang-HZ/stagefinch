@@ -44,6 +44,13 @@ description: 用 browser_* 工具驱动用户自己的 Chrome（复用登录态�
 6. 抓接口：先做操作，再 `network_wait` / `network`，再用 `request_detail({ requestIds })` 一次读完相关请求。
 7. 收尾:结果页留给用户看,组名说清是什么;查资料/中转页 `close_all`。多步任务断了先 `trace`,不是从头再来。
 
+## 会话身份自报（可选）
+
+当当前客户端加载的 `browser_set_label`（或 `browser_new_tab`）参数 schema 包含可选的 `session`、`workspace`、`branch`、`client`、`surface`（`app|cli|ide|web`）字段时，建议在每个会话首次操作时顺带传入简短的会话标题与当前工作区上下文（如 `session` 与 `workspace` 路径或项目名），让 Chrome 标签组与 Stagefinch 扩展弹窗清晰展示本次会话的来源与归属：
+
+- `browser_set_label` 支持增量更新（只传需要补充的身份字段，不会清空之前已报字段；schema 允许时也可不传 `label` 单独更新身份）。
+- **严格可选，兼容旧缓存 schema**：部分客户端（如缓存了注册时工具列表的桌面端）可能尚未暴露这些新增参数；若当前工具定义里没有这些字段，直接省略即可，不要硬传导致参数校验报错——Stagefinch 仍会通过启动器环境变量/CLI 旗标、MCP `roots/list`、`clientInfo` 规范化及本机进程/Git 元数据自动解析身份。
+
 ## 跨工具的坑
 
 - **别用 `eval` 绕过工具**:写 `el.value`、派发 `mouseover`、`querySelector().click()` 都不派可信事件、不触发 `:hover`、跳过校验和验命中,而且"跑成功"看不出没生效。要点用 `click`,要悬停用 `hover`,要填值用 `set`,要拖拽走 `cdp` 的配方。
