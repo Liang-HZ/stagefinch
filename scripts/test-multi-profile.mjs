@@ -1840,6 +1840,7 @@ section("E2. 旧版扩展（hello 不带 profileId）向后兼容与混合共存
   const mockOwner = net.createServer((conn) => {
     peerConn = conn;
     LIVE_SOCKS.add(conn);
+    conn.on("error", () => {});
     const snonce = handshakeNonce();
     conn.write(JSON.stringify({ type: "challenge", nonce: snonce }) + "\n");
     let buf = "";
@@ -1893,6 +1894,7 @@ section("E2. 旧版扩展（hello 不带 profileId）向后兼容与混合共存
     });
   });
 
+  mockOwner.on("error", () => {});
   await new Promise((resolve) => mockOwner.listen(ep(box.sock), resolve));
   try {
     const peer = createBridgeRuntime({
