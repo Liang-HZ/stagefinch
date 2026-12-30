@@ -1265,5 +1265,19 @@ console.log("\n\x1b[1mOfficial MCP Registry (server.json) 与 Claude Plugin Mark
   );
 }
 
+console.log("\n\x1b[1m版本同步配置：updates.autoUpdate 校验与默认开启\x1b[0m");
+{
+  const def = cfg.defaults();
+  check("DEFAULTS.updates.autoUpdate 默认为 true", def.updates?.autoUpdate === true, JSON.stringify(def.updates));
+  const okFalse = cfg.normalize({ version: 1, updates: { autoUpdate: false } });
+  check("updates.autoUpdate=false 合法且零 problems", okFalse.value?.updates?.autoUpdate === false && okFalse.problems.length === 0, JSON.stringify(okFalse));
+  const badBool = cfg.normalize({ version: 1, updates: { autoUpdate: "yes" } });
+  check("updates.autoUpdate 非布尔值判致命拒绝（value=null）", badBool.value === null && badBool.problems.length > 0, JSON.stringify(badBool));
+  const badObj = cfg.normalize({ version: 1, updates: [] });
+  check("updates 非对象判致命拒绝（value=null）", badObj.value === null && badObj.problems.length > 0, JSON.stringify(badObj));
+  const extraKey = cfg.normalize({ version: 1, updates: { autoUpdate: true, unknownFlag: 1 } });
+  check("updates 未知子键记入 problems 且保留已知键", extraKey.value?.updates?.autoUpdate === true && extraKey.problems.some((p) => p.includes("updates.unknownFlag")), JSON.stringify(extraKey));
+}
+
 console.log(`\n${failed ? "\x1b[31m" : "\x1b[32m"}${passed} 通过，${failed} 失败\x1b[0m\n`);
 process.exit(failed ? 1 : 0);

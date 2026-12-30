@@ -15,8 +15,9 @@ description: 安装 / 配置 / 排障 Stagefinch / Install, configure, or troubl
 - 点名的客户端不在 `agents[]` 清单里 → 先跑 `npx -y stagefinch@latest install --yes --no-agents`，再走 skill 的「分支 A：安装器没收录这个客户端」。
 - 已经装过、说不通/连不上 → 走「分支 B：排障」，先拿 `check --json --offline` 与 `browser_status` 数据再下结论。
 
-硬规则（skill 里写全了，这里只重复最容易被跳过的三条）：
+硬规则（skill 里写全了，这里只重复最容易被跳过的四条）：
 
-1. **没有真的调用过一次 `browser_status` 并拿到 `connected: true` 就不许说"端到端已连通"**。
-2. **不擅自重启用户的客户端、不擅自退出他的 Chrome**；改任何配置文件之前先备份。
-3. 装完把「注册进了哪几个客户端」和「怎么单独摘掉一家（`npx -y stagefinch@latest uninstall --agents=<id>`）」原样告诉用户。
+1. **有终端工具就全程由你代装到底**：绝不让用户自己开终端、去 `nodejs.org` 下安装包或手工敲 `install`/`check`；缺环境时最多只问一句「是否批准由我自动安装（免 sudo 装入 `~/.stagefinch/node`）」，用户回复同意后立即由你继续跑完所有步骤。
+2. **没有真的调用过一次 `browser_status` 并拿到 `connected: true` 就不许说"端到端已连通"**。
+3. **不擅自重启用户的客户端、不擅自退出他的 Chrome**；改任何配置文件之前先备份。
+4. 装完把「注册进了哪几个客户端」和「怎么单独摘掉一家（`npx -y stagefinch@latest uninstall --agents=<id>`）」原样告诉用户。

@@ -127,7 +127,7 @@ if (facts) {
   check("extension.id 是 32 位扩展 ID", /^[a-p]{32}$/.test(facts.extension?.id || ""), facts.extension?.id);
   check("extension.ids 至少含开发版那个（host 清单按它逐个枚举）", Array.isArray(facts.extension?.ids) && facts.extension.ids[0] === facts.extension.id);
   check("storeUrl 要么是 null 要么是商店链接（不许是空串这种半吊子）", facts.extension?.storeUrl === null || /^https:\/\/chromewebstore\.google\.com\/detail\//.test(facts.extension?.storeUrl || ""), String(facts.extension?.storeUrl));
-  check("AGENT_INSTALL.md 存在且包含商店链接、npx -y 安装命令、check --json --offline、无终端分支与离线兜底", (() => {
+  check("AGENT_INSTALL.md 存在且包含商店链接、npx -y 安装命令、check --json --offline、无终端分支、零 sudo 独立 Node 引导与离线兜底", (() => {
     const doc = fs.readFileSync(path.join(ROOT, "AGENT_INSTALL.md"), "utf8");
     return (
       doc.includes("https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml") &&
@@ -135,6 +135,8 @@ if (facts) {
       doc.includes("npx -y stagefinch@latest check --json --offline") &&
       doc.includes("No-Terminal Guided Setup") &&
       doc.includes("registry.npmmirror.com") &&
+      doc.includes("https://npmmirror.com/mirrors/node/latest-v22.x") &&
+      doc.includes(".stagefinch-managed") &&
       doc.includes("eknmigackgheebnojadpjepdoebpfnil")
     );
   })());
@@ -632,6 +634,98 @@ console.log("\n\x1b[1m运行时内容漂移：runtimeDrift 只认字节，不认
   );
 
   fs.rmSync(RUNTIME_DIR, { recursive: true, force: true });
+}
+
+// ---------------------------------------- 11. 零 Node 引导脚本语法与托管 Node 清理
+
+console.log("\n\x1b[1m零 Node 引导脚本语法、CLI wrapper PATH 与托管 Node 卸载清理\x1b[0m");
+{
+  const doc = fs.readFileSync(path.join(ROOT, "AGENT_INSTALL.md"), "utf8");
+  const bashBlocks = [...doc.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const probeBlock = bashBlocks.find((b) => b.includes("NODE_BIN="));
+  const bootBlock = bashBlocks.find((b) => b.includes("SHASUMS256.txt"));
+  check("AGENT_INSTALL.md 包含 bash Node 探测块与 SHA-256 校验引导块", !!probeBlock && !!bootBlock);
+  if (process.platform !== "win32" && probeBlock && bootBlock) {
+    for (const [name, src] of [["probe", probeBlock], ["bootstrap", bootBlock]]) {
+      const shCheck = spawnSync("sh", ["-n", "-c", src], { encoding: "utf8" });
+      check(`AGENT_INSTALL.md ${name} 块通过 sh -n 语法检查`, shCheck.status === 0, shCheck.stderr);
+      const bashCheck = spawnSync("bash", ["-n", "-c", src], { encoding: "utf8" });
+      check(`AGENT_INSTALL.md ${name} 块通过 bash -n 语法检查`, bashCheck.status === 0, bashCheck.stderr);
+    }
+    const probeRun = spawnSync("sh", ["-c", probeBlock], { encoding: "utf8", env: { ...process.env, HOME: FAKE_HOME } });
+    check(
+      "AGENT_INSTALL.md probe 块在真实 shell 中可零报错执行并输出 NODE_BIN=",
+      probeRun.status === 0 && /^NODE_BIN=.+/m.test(probeRun.stdout),
+      `status=${probeRun.status} out=${probeRun.stdout} err=${probeRun.stderr}`
+    );
+  }
+
+  // 验证 managed Node 卸载：带 .stagefinch-managed 标记会被清理，不带标记则保留不误删；
+  // 同时验证 ~/.local/bin/stagefinch 含 export PATH= 固化 node 所在目录。
+  const isoHome = fs.mkdtempSync(path.join(os.tmpdir(), "sf-mnode-home-"));
+  try {
+    fs.mkdirSync(
+      process.platform === "darwin"
+        ? path.join(isoHome, "Library", "Application Support", "Google", "Chrome")
+        : process.platform === "win32"
+          ? path.join(isoHome, "AppData", "Local", "Google", "Chrome", "User Data")
+          : path.join(isoHome, ".config", "google-chrome"),
+      { recursive: true }
+    );
+    const localBin = path.join(isoHome, ".local", "bin");
+    fs.mkdirSync(localBin, { recursive: true });
+    const runIso = (args) =>
+      spawnSync(process.execPath, [INSTALLER, ...args], {
+        encoding: "utf8",
+        timeout: 60000,
+        env: { ...process.env, HOME: isoHome, USERPROFILE: isoHome, STAGEFINCH_LANG: "zh" },
+      });
+
+    const inst = runIso(["--yes", "--no-agents"]);
+    check("隔离 HOME 安装 --yes --no-agents 成功", inst.status === 0, (inst.stdout + inst.stderr).slice(-240));
+    if (process.platform !== "win32") {
+      const cliWrapper = path.join(localBin, "stagefinch");
+      const cliBody = fs.existsSync(cliWrapper) ? fs.readFileSync(cliWrapper, "utf8") : "";
+      check(
+        "~/.local/bin/stagefinch 固化 export PATH=<nodeDir>（零系统 PATH 也可执行）",
+        cliBody.includes("export PATH=") && cliBody.includes(path.dirname(process.execPath)),
+        cliBody
+      );
+    }
+
+    // (a) 带 .stagefinch-managed 标记 → install 与 check 绝不误删，只有 uninstall 才清理
+    const managedNodeDir = path.join(isoHome, ".stagefinch", "node");
+    fs.mkdirSync(path.join(managedNodeDir, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(managedNodeDir, ".stagefinch-managed"), "");
+    fs.writeFileSync(path.join(managedNodeDir, "bin", "dummy"), "ok");
+    const reinst = runIso(["--yes", "--no-agents"]);
+    const rechk = runIso(["--check"]);
+    check(
+      "install 与 check 绝不误删带 .stagefinch-managed 标记的 ~/.stagefinch/node",
+      reinst.status === 0 && fs.existsSync(path.join(managedNodeDir, "bin", "dummy")),
+      `reinst=${reinst.status} rechk=${rechk.status} exists=${fs.existsSync(path.join(managedNodeDir, "bin", "dummy"))}`
+    );
+    const un1 = runIso(["--uninstall", "--yes"]);
+    check(
+      "uninstall 清理带 .stagefinch-managed 标记的 ~/.stagefinch/node",
+      un1.status === 0 && !fs.existsSync(managedNodeDir),
+      `status=${un1.status} exists=${fs.existsSync(managedNodeDir)}`
+    );
+
+    // (b) 不带 .stagefinch-managed 标记 → uninstall 绝不误删用户自建目录
+    const inst2 = runIso(["--yes", "--no-agents"]);
+    check("第二次隔离安装成功", inst2.status === 0);
+    fs.mkdirSync(managedNodeDir, { recursive: true });
+    fs.writeFileSync(path.join(managedNodeDir, "user-file.txt"), "keep");
+    const un2 = runIso(["--uninstall", "--yes"]);
+    check(
+      "uninstall 绝不误删无 .stagefinch-managed 标记的 ~/.stagefinch/node",
+      un2.status === 0 && fs.existsSync(path.join(managedNodeDir, "user-file.txt")),
+      `status=${un2.status} exists=${fs.existsSync(managedNodeDir)}`
+    );
+  } finally {
+    fs.rmSync(isoHome, { recursive: true, force: true });
+  }
 }
 
 console.log(`\n${failed ? "\x1b[31m" : "\x1b[32m"}${passed} 通过，${failed} 失败\x1b[0m\n`);

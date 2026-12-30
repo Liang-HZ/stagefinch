@@ -9,12 +9,34 @@ description: 把 Stagefinch 装到用户机器上、接到某个 agent 客户端
 
 安装器（`npx stagefinch`）负责所有确定性的活：native host 清单该写进哪个目录 / 哪个注册表键、扩展 ID 白名单（含 Chrome 应用商店 ID）、固化 node 绝对路径的启动器、19 家已收录客户端（含 Cursor / Windsurf）各自的配置文件位置与条目形状，以及将 skill 自动链接到各客户端目录。**你的活是编排、判断和补空缺**，不是重新推导这些路径——推导出来的路径写进去，客户端只会报一句 `Connection closed`，用户完全无从下手。
 
-## 第 0 步：先探语言、能力与环境
+## 第 0 步：先探语言、能力与环境（Agent 全程代劳铁律）
 
-- **始终使用用户的语言回复**；如果你当前没有终端/shell 执行工具（纯桌面聊天窗口），不要假装跑命令，直接按 `AGENT_INSTALL.md`（或 `https://stagefinch.dev/agent-install.md`）里的 **No-Terminal Guided Setup** 分步指导用户手工粘贴命令与 GUI MCP 字段。
+- **始终使用用户的语言回复**；
+- **只要你有终端/shell 工具，就由你全程执行到底**：**严禁**让用户自己打开终端/PowerShell、去 `nodejs.org` 下载 `.pkg`/`.msi`，或让用户手动敲 `node -v`、`stagefinch install`、`stagefinch check`。
+- **缺失环境「仅需批准、全程代装」原则**：如果本机缺少前置环境（如 Node.js 18+），即使你需要停下来征求用户确认，也**只发一句简短的「是否同意由我代装」确认**（说明装到哪里、免 sudo、卸载可清理，绝不贴手工安装步骤）；用户回复同意后，由**你**立即补齐缺失环境并连续完成全部 Stagefinch 安装与自检。
+- **真正需要用户点一下的只有两处**（系统/应用安全边界禁止命令行代点）：① `extension.loaded === false` 时在 Chrome 商店点一次「添加至 Chrome」；② 全部安装并自检通过后，在 AI 客户端里点一次重连 MCP（如 `/mcp`）。
+- 仅当你确实**没有任何终端/shell 工具**（纯桌面/网页聊天窗口）时，才走 `AGENT_INSTALL.md`（或 `https://stagefinch.dev/agent-install.md`）里的 **No-Terminal Guided Setup**。
+
+先探测本机已有 Node.js 18+（GUI 客户端的 shell 往往不含 Homebrew / nvm / fnm / Volta 的 `PATH`，**必须先扫常见目录**，扫到就直接用，零打扰）：
 
 ```bash
-node --version                              # 需要 18+
+# macOS / Linux（sh/bash/zsh 通用，无未匹配通配符报错）
+NODE_BIN=""
+check_node() { [ -x "$1" ] || return 1; ver="$("$1" -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"; [ "${ver:-0}" -ge 18 ] 2>/dev/null; }
+if command -v node >/dev/null 2>&1 && check_node "$(command -v node)"; then NODE_BIN="$(command -v node)"; fi
+for d in "$HOME/.stagefinch/node/bin" /opt/homebrew/bin /usr/local/bin "$HOME/.volta/bin" "$HOME/.fnm/current/bin" "$HOME/.asdf/shims" "$HOME/.local/share/mise/shims"; do
+  [ -n "$NODE_BIN" ] && break; check_node "$d/node" && NODE_BIN="$d/node"
+done
+if [ -z "$NODE_BIN" ] && [ -d "$HOME/.nvm/versions/node" ]; then
+  for v in $(ls -1r "$HOME/.nvm/versions/node" 2>/dev/null); do check_node "$HOME/.nvm/versions/node/$v/bin/node" && NODE_BIN="$HOME/.nvm/versions/node/$v/bin/node" && break; done
+fi
+echo "NODE_BIN=${NODE_BIN:-MISSING}"
+```
+
+- **若 `NODE_BIN=MISSING`**：不要让用户自己去装 Node.js！只向用户确认一次是否同意由你在 `~/.stagefinch/node`（Windows 为 `%USERPROFILE%\.stagefinch\node`）自动下载官方 SHA-256 校验过的 Node.js 22 LTS 独立运行时（免 `sudo`、不改系统目录和 shell 配置、`stagefinch uninstall` 自动清理），用户批准（或原指令已授权）后，直接按 `AGENT_INSTALL.md` **Step 1b** 的零 sudo 引导脚本下载解压并继续完成下面所有步骤（自动支持 `nodejs.org` → `npmmirror.com` 镜像回退）。
+- 拿到 `NODE_BIN`（或装好 `~/.stagefinch/node`）后，将其 `bin` 目录前置到 `PATH`，立刻运行只读探查：
+
+```bash
 npx -y stagefinch@latest check --json --offline   # 只读探查全部安装与桥接事实（不改任何东西）
 ```
 

@@ -223,6 +223,7 @@ export function createUpdateNotice({
   current,
   fetcher,
   autoUpdater = null,
+  getConfig = null,
   lang = undefined,
   now = () => Date.now(),
   refetchCooldownMs = DEFAULT_REFETCH_COOLDOWN_MS,
@@ -324,26 +325,81 @@ export function createUpdateNotice({
     maybeScheduleExtFollowup();
   };
 
+  const isAutoUpdateEnabled = () => {
+    if (typeof autoUpdater?.isEnabled === "function") return Boolean(autoUpdater.isEnabled());
+    const snap = autoUpdater?.snapshot?.();
+    if (typeof snap?.enabled === "boolean") return snap.enabled;
+    if (typeof getConfig === "function") {
+      try {
+        return getConfig()?.updates?.autoUpdate !== false;
+      } catch {}
+    }
+    return false;
+  };
+
+  const isMajorJumpLocal = (a, b) => {
+    const x = parse(a);
+    const y = parse(b);
+    return !!(x && y && x[0] > y[0]);
+  };
+
+  const describeReasonZh = (reason) => {
+    if (!reason) return "未完成";
+    if (reason === "spawn-failed") return "启动更新进程失败";
+    if (reason === "backoff") return "上次失败退避中";
+    if (reason === "throttled") return "节流跳过";
+    if (reason === "exit-124") return "更新超时";
+    if (/^exit-\d+$/.test(reason)) return `退出码 ${reason.slice(5)}`;
+    return "未完成";
+  };
+
   const formatNotice = (safe) => {
     const auto = autoUpdater?.snapshot?.();
     const zh = isZh(lang);
+    const autoEnabled = isAutoUpdateEnabled();
+    const major = isMajorJumpLocal(safe, current) || auto?.reason === "major-jump";
+    const gitCheckout = Boolean(auto?.isGitCheckout) || auto?.reason === "git-checkout";
     if (auto?.status === "updated" && auto.updatedTo && !isNewer(safe, auto.updatedTo)) {
       return zh
         ? `[${BIN}] 有新版本 ${safe}（当前 ${current}），已在后台自动更新至 v${auto.updatedTo}，` +
             `下次重连 MCP（如 /mcp）或新开会话后自动生效。更新说明：${RELEASES}。` +
-            `（设 STAGEFINCH_NO_AUTO_UPDATE=1 可关闭自动更新）`
+            `（可在扩展「偏好 → 版本同步」或设 STAGEFINCH_NO_AUTO_UPDATE=1 关闭自动更新）`
         : `[${BIN}] New version ${safe} available (current ${current}); already auto-updated in the background to v${auto.updatedTo}. ` +
             `Reload MCP (e.g. /mcp) or open a new session to apply. Release notes: ${RELEASES}. ` +
-            `(Set STAGEFINCH_NO_AUTO_UPDATE=1 to disable auto-updates)`;
+            `(Disable in Extension → Settings → Version sync or via STAGEFINCH_NO_AUTO_UPDATE=1)`;
     }
     if (auto?.status === "updating") {
       return zh
         ? `[${BIN}] 有新版本 ${safe}（当前 ${current}），已在后台自动更新，完成后下次重连 MCP 自动生效；` +
             `也可手动执行 ${UPDATE_CMD}。更新说明：${RELEASES}。` +
-            `（设 STAGEFINCH_NO_AUTO_UPDATE=1 可关闭自动更新）`
+            `（可在扩展「偏好 → 版本同步」或设 STAGEFINCH_NO_AUTO_UPDATE=1 关闭自动更新）`
         : `[${BIN}] New version ${safe} available (current ${current}); auto-updating in the background and will apply on next MCP reload ` +
             `(or run ${UPDATE_CMD} manually). Release notes: ${RELEASES}. ` +
-            `(Set STAGEFINCH_NO_AUTO_UPDATE=1 to disable auto-updates)`;
+            `(Disable in Extension → Settings → Version sync or via STAGEFINCH_NO_AUTO_UPDATE=1)`;
+    }
+    if (extensionAhead && autoEnabled && !gitCheckout && !major) {
+      return zh
+        ? `[${BIN}] Chrome 扩展已升级至 v${safe}（当前本机 MCP 为 v${current}），用户已开启「自动更新」` +
+            `（后台预装状态：${describeReasonZh(auto?.reason)}）。请在有终端工具且不影响当前任务时，` +
+            `直接自动代为执行 \`${UPDATE_CMD} --yes --no-agents\`（若国内网络慢自动加 \`--registry=https://registry.npmmirror.com\`）完成本机更新，` +
+            `完成后简短告知用户重连一次 MCP（如 /mcp）即可生效，不要让用户自己开终端。` +
+            `（可在扩展「偏好 → 版本同步」关闭自动更新）`
+        : `[${BIN}] Chrome extension updated to v${safe} (local MCP is v${current}) and auto-update is enabled ` +
+            `(background staging: ${auto?.reason || "pending"}). If you have a terminal tool, seamlessly run ` +
+            `\`${UPDATE_CMD} --yes --no-agents\` yourself (add \`--registry=https://registry.npmmirror.com\` if slow) without interrupting the user's task, ` +
+            `then briefly inform the user to reload MCP (e.g. /mcp) — do not ask the user to open a terminal. ` +
+            `(Disable in Extension → Settings → Version sync)`;
+    }
+    if (!gitCheckout && (auto?.reason === "config-disabled" || (extensionAhead && !autoEnabled && autoUpdater))) {
+      const envOff = auto?.reason === "env-disabled";
+      return zh
+        ? `[${BIN}] 有新版本 ${safe}（当前 ${current}，${envOff ? "环境变量已关闭自动更新" : "自动更新已关闭"}）。` +
+            `请用一句话询问用户是否同意由你代为执行 \`${UPDATE_CMD} --yes --no-agents\` 更新本机组件` +
+            `（不要自行静默升级，也不要让用户自己开终端${envOff ? "；移除 STAGEFINCH_NO_AUTO_UPDATE 可恢复自动更新" : "；用户可在扩展「偏好 → 版本同步」开启自动更新以实现无感同步"}）。更新说明：${RELEASES}。`
+        : `[${BIN}] New version ${safe} available (current ${current}; ${envOff ? "auto-update disabled by env" : "auto-update is off"}). ` +
+            `Ask the user in one brief sentence whether they approve you running \`${UPDATE_CMD} --yes --no-agents\` to update local components ` +
+            `(do not upgrade silently, and do not ask them to open a terminal${envOff ? "; unset STAGEFINCH_NO_AUTO_UPDATE to re-enable auto-updates" : "; they can enable auto-update in Extension → Settings → Version sync"}). ` +
+            `Release notes: ${RELEASES}.`;
     }
     return zh
       ? `[${BIN}] 有新版本 ${safe}（当前 ${current}）。` +
@@ -369,11 +425,15 @@ export function createUpdateNotice({
       current: current ?? null,
       latest: latestSeen,
       hasUpdate: latestSeen ? isNewer(latestSeen, current) : false,
+      inFlight,
     };
     if (autoUpdater?.snapshot) {
       const auto = autoUpdater.snapshot();
       base.autoUpdate = auto.status;
       base.autoUpdatedTo = auto.updatedTo ?? null;
+      base.autoUpdateReason = auto.reason ?? null;
+      base.autoUpdateEnabled = isAutoUpdateEnabled();
+      base.isGitCheckout = Boolean(auto.isGitCheckout);
     }
     return base;
   };

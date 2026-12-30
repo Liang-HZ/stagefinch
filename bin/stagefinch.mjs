@@ -87,7 +87,7 @@ const USAGE_ZH = `Stagefinch — 让 AI agent 操作你已经登录的那个 Chr
 Chrome 扩展直接从应用商店一键安装（自动更新，不用开开发者模式、不用重启 Chrome）：
   https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml
 让你的 AI agent 自动完成安装（贴给任意客户端，支持离线与未收录客户端）：
-  帮我安装 Stagefinch：执行 \`npx -y ${PKG}@latest guide\`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。
+  帮我安装并接入 Stagefinch：执行 \`npx -y ${PKG}@latest guide\`（若无终端或缺少 node/npx，直接读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引由你全程自动完成安装与自检；若缺环境请先征得我同意后由你代装，不要让我自己开终端或手工下载。
 `;
 
 const USAGE_EN = `Stagefinch — Let your AI agent drive the real, signed-in Chrome you already use
@@ -128,7 +128,7 @@ Global flags: --lang=en|zh (or set STAGEFINCH_LANG=en|zh)
 Chrome Web Store extension (1-click install, auto-updates, no Chrome restart needed):
   https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml
 Let any AI agent install Stagefinch automatically:
-  Install Stagefinch for me: run \`npx -y ${PKG}@latest guide\` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it.
+  Install and connect Stagefinch for me: run \`npx -y ${PKG}@latest guide\` (if you have no terminal or lack node/npx, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and complete the full setup and self-check yourself — if any prerequisite is missing, ask only for my approval and install it yourself; do not ask me to open a terminal or download installers.
 `;
 
 const USAGE = L(USAGE_ZH, USAGE_EN);

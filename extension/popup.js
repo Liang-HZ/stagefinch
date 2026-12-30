@@ -15,8 +15,8 @@ const agentPromptText = () =>
   SF_I18N
     ? SF_I18N.agentPrompt()
     : L(
-        "帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。",
-        "Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it."
+        "帮我安装并接入 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端或缺少 node/npx，直接读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引由你全程自动完成安装与自检；若缺环境请先征得我同意后由你代装，不要让我自己开终端或手工下载。",
+        "Install and connect Stagefinch for me: run `npx -y stagefinch@latest guide` (if you have no terminal or lack node/npx, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and complete the full setup and self-check yourself — if any prerequisite is missing, ask only for my approval and install it yourself; do not ask me to open a terminal or download installers."
       );
 
 // 状态在标签条上是靠**组的颜色**表达的（0.41.0 起不再用 emoji 前缀），这里跟着走：
@@ -1453,8 +1453,8 @@ function render(s) {
       const acts = document.createElement("div");
       acts.className = "diag-acts";
       acts.append(
-        makeCopyBtn(L("复制安装命令", "Copy install command"), INSTALL_CMD),
-        makeCopyBtn(L("复制给 Agent 的指令", "Copy prompt for Agent"), agentPromptText())
+        makeCopyBtn(L("复制给 Agent 的指令", "Copy prompt for Agent"), agentPromptText()),
+        makeCopyBtn(L("复制安装命令", "Copy install command"), INSTALL_CMD)
       );
       const guide = document.createElement("a");
       guide.href = "welcome.html";
@@ -1483,8 +1483,8 @@ function render(s) {
     const acts = document.createElement("div");
     acts.className = "diag-acts";
     acts.append(
-      makeCopyBtn(L("复制安装命令", "Copy install command"), INSTALL_CMD),
-      makeCopyBtn(L("复制给 Agent 的指令", "Copy prompt for Agent"), agentPromptText())
+      makeCopyBtn(L("复制给 Agent 的指令", "Copy prompt for Agent"), agentPromptText()),
+      makeCopyBtn(L("复制安装命令", "Copy install command"), INSTALL_CMD)
     );
     const guide = document.createElement("a");
     guide.href = "welcome.html";
@@ -1678,12 +1678,18 @@ function cfgShow(r, changed) {
   lastCfgState = { r, changed };
   const hint = $("cfghint");
   const tiers = document.getElementById("profile");
+  const autoUp = $("autoUpdate");
   if (!r || !r.ok) {
     tiers.classList.add("off");
+    if (autoUp) autoUp.disabled = true;
     hint.textContent = (r && r.error) || L("读不到配置", "Unable to read config");
     return;
   }
   tiers.classList.remove("off");
+  if (autoUp) {
+    autoUp.disabled = false;
+    autoUp.checked = r.value?.updates?.autoUpdate !== false;
+  }
   if (r.value?.chromeProfiles) {
     profConfigCache = r.value.chromeProfiles;
     if (lastStatus) renderProfiles(lastStatus);
@@ -1705,6 +1711,13 @@ document.getElementById("profile").addEventListener("change", (e) => {
     if (!chrome.runtime.lastError) cfgShow(r, true);
   });
 });
+if ($("autoUpdate")) {
+  $("autoUpdate").addEventListener("change", (e) => {
+    chrome.runtime.sendMessage({ type: "popup-config", patch: { updates: { autoUpdate: e.target.checked } } }, (r) => {
+      if (!chrome.runtime.lastError) cfgShow(r, true);
+    });
+  });
+}
 chrome.runtime.sendMessage({ type: "popup-config" }, (r) => {
   if (!chrome.runtime.lastError) cfgShow(r, false);
 });

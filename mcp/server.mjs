@@ -29,7 +29,7 @@ import { readEnvIdentity, workspaceFromRoots, toStatusIdentity } from "./agent-i
 import { isZh } from "./i18n.mjs";
 
 const NAME = "stagefinch";
-const VERSION = "0.66.1";
+const VERSION = "0.67.0";
 /** 本进程起来的时刻。CDP 模式下工具层就在本进程里，它也是「工具层代码的加载时刻」 */
 const PROCESS_STARTED_AT = Date.now();
 
@@ -233,8 +233,8 @@ const ENV_IDENTITY = (() => {
 })();
 
 // 后台查一次有没有新版，并按安全策略静默预装同主版本更新（见 update-notice.mjs / auto-update.mjs）
-const autoUpdater = createAutoUpdater({ current: VERSION });
-const updateNotice = createUpdateNotice({ current: VERSION, autoUpdater });
+const autoUpdater = createAutoUpdater({ current: VERSION, getConfig: () => CONFIG });
+const updateNotice = createUpdateNotice({ current: VERSION, autoUpdater, getConfig: () => CONFIG });
 
 const bridge = createBridgeRuntime({
   version: VERSION,
@@ -244,6 +244,7 @@ const bridge = createBridgeRuntime({
   logErr,
   cancelledError: CANCELLED_ERROR,
   onExtensionVersion: (v) => updateNotice.onExtensionVersion(v),
+  getUpdateState: () => updateNotice.snapshot(),
   getConfig: () => CONFIG,
   envIdentity: ENV_IDENTITY,
 });
@@ -1358,7 +1359,7 @@ async function handle(msg) {
         // 失败的返回里，模型正在读错误原因，多一句无关的话只会干扰判断。
         const notice = updateNotice.take();
         if (notice) content.push({ type: "text", text: notice });
-        const mismatch = versionMismatchNotice();
+        const mismatch = versionMismatchNotice({ updateNoticeEmitted: Boolean(notice) });
         if (mismatch) content.push({ type: "text", text: mismatch });
         // 被取消的调用**一个字都不回**（规范：「Not send a response for the cancelled
         // request」）。track.done() 报 false 就是这一种

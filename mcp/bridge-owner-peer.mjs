@@ -91,6 +91,7 @@ function createBridgeRuntime({
   logErr,
   cancelledError,
   onExtensionVersion,
+  getUpdateState = null,
   getConfig,
   envIdentity,
 }) {
@@ -1319,6 +1320,42 @@ function createBridgeRuntime({
     return `p_${crypto.randomBytes(6).toString("hex")}`;
   }
 
+  function isIncomingOlderSameRuntime(incoming, existing) {
+    if (!incoming || !existing) return false;
+    if (Number.isInteger(incoming.pid) && Number.isInteger(existing.pid) && incoming.pid === existing.pid) {
+      return false;
+    }
+    const inBoot = typeof incoming.bootedAt === "number" ? incoming.bootedAt : null;
+    const exBoot = typeof existing.bootedAt === "number" ? existing.bootedAt : null;
+    if (inBoot !== null && exBoot !== null && inBoot !== exBoot) return inBoot < exBoot;
+    const inStart = typeof incoming.hostStartedAt === "number" ? incoming.hostStartedAt : null;
+    const exStart = typeof existing.hostStartedAt === "number" ? existing.hostStartedAt : null;
+    if (inStart !== null && exStart !== null && inStart !== exStart) return inStart < exStart;
+    return false;
+  }
+
+  function closeSupersededHost(conn, profileId, byPid) {
+    if (!conn || conn.destroyed) return;
+    try {
+      sendLine(conn, {
+        type: "host-superseded",
+        profileId,
+        ...(Number.isInteger(byPid) ? { byPid } : {}),
+      });
+      conn.end();
+      const t = setTimeout(() => {
+        try {
+          if (!conn.destroyed) conn.destroy();
+        } catch {}
+      }, 80);
+      t.unref?.();
+    } catch {
+      try {
+        if (!conn.destroyed) conn.destroy();
+      } catch {}
+    }
+  }
+
   async function installHostWithKey(entry, targetKey, { isLegacy = false, runtimeId = null } = {}) {
     if (!entry || entry.conn.destroyed) return;
     if (entry.conflictChecking && entry.conflictCheckingKey === targetKey) {
@@ -1347,6 +1384,30 @@ function createBridgeRuntime({
 
     if (existing && existing !== entry) {
       const sameRuntime = !!(existing.runtimeId && runtimeId && existing.runtimeId === runtimeId);
+      const existingAliveConn = !!(existing.conn && !existing.conn.destroyed);
+      // 同一 runtimeId 下不同 PID 并发（如旧 host 端口泄漏或未退出）：
+      // 先比较 (bootedAt, hostStartedAt)，若新连进来的反而是更老的进程，探活当前主连接；
+      // 只要当前主连接活着，直接让老进程 host-superseded 退出，绝不反踢活进程。
+      if (sameRuntime && existingAliveConn && isIncomingOlderSameRuntime(entry, existing)) {
+        if (hosts.get(prevKey) === entry) hosts.delete(prevKey);
+        const checkSeq = ++entry.conflictSeq;
+        entry.conflictChecking = true;
+        entry.conflictCheckingKey = resolvedKey;
+        const alive = await probeHostAlive(existing);
+        if (entry.conflictSeq !== checkSeq) return;
+        entry.conflictChecking = false;
+        entry.conflictCheckingKey = null;
+        if (entry.conn.destroyed) return;
+        if (alive && hosts.get(resolvedKey) === existing && !existing.conn.destroyed) {
+          hostByConn.delete(entry.conn);
+          closeSupersededHost(entry.conn, resolvedKey, existing.pid);
+          return;
+        }
+        const curAfterProbe = hosts.get(resolvedKey);
+        if (curAfterProbe && curAfterProbe !== entry && curAfterProbe !== existing) {
+          return installHostWithKey(entry, targetKey, { isLegacy, runtimeId });
+        }
+      }
       const canReplaceImmediately = sameRuntime || !existing.conn || existing.conn.destroyed;
       let evictTarget = canReplaceImmediately ? existing : null;
       if (!canReplaceImmediately) {
@@ -1407,9 +1468,20 @@ function createBridgeRuntime({
         if (hosts.get(resolvedKey) === evictTarget) hosts.delete(resolvedKey);
         hostByConn.delete(oldConn);
         failCallsForHostConn(oldConn, `浏览器配置文件 ${resolvedKey} 正在重连，请重试`);
-        try {
-          if (oldConn && !oldConn.destroyed) oldConn.destroy();
-        } catch {}
+        const notifySuperseded =
+          sameRuntime &&
+          oldConn &&
+          !oldConn.destroyed &&
+          Number.isInteger(evictTarget.pid) &&
+          Number.isInteger(entry.pid) &&
+          evictTarget.pid !== entry.pid;
+        if (notifySuperseded) {
+          closeSupersededHost(oldConn, resolvedKey, entry.pid);
+        } else {
+          try {
+            if (oldConn && !oldConn.destroyed) oldConn.destroy();
+          } catch {}
+        }
       }
     }
 
@@ -2407,8 +2479,10 @@ function createBridgeRuntime({
           conn,
           connId,
           pid: Number.isInteger(helloMsg?.pid) ? helloMsg.pid : null,
+          hostStartedAt:
+            typeof helloMsg?.hostStartedAt === "number" && Number.isFinite(helloMsg.hostStartedAt) ? helloMsg.hostStartedAt : null,
           version: null,
-          bootedAt: null,
+          bootedAt: typeof helloMsg?.bootedAt === "number" && Number.isFinite(helloMsg.bootedAt) ? helloMsg.bootedAt : null,
           connectedAt: Date.now(),
           meta: {
             browser: "",
@@ -3639,7 +3713,7 @@ function createBridgeRuntime({
     if (parts.length < 2 || parts.some((p) => !/^\d+$/.test(p))) return null;
     return [Number(parts[0]), Number(parts[1]), Number(parts[2] ?? 0)];
   }
-  function versionMismatchNotice() {
+  function versionMismatchNotice({ updateNoticeEmitted = false } = {}) {
     if (versionMismatchSaid) return null;
     const ext = toolLayerVersion();
     if (!ext) return null;
@@ -3648,14 +3722,86 @@ function createBridgeRuntime({
     if (sv && ev ? sv[0] === ev[0] && sv[1] === ev[1] && sv[2] === ev[2] : String(version).trim() === String(ext).trim()) {
       return null;
     }
+    const safeExt = ev ? ev.join(".") : String(ext).replace(/[^0-9A-Za-z._-]/g, "").slice(0, 32);
+    const extAhead = !!(
+      sv &&
+      ev &&
+      (ev[0] > sv[0] || (ev[0] === sv[0] && (ev[1] > sv[1] || (ev[1] === sv[1] && ev[2] > sv[2]))))
+    );
+    const up = typeof getUpdateState === "function" ? getUpdateState() : null;
+    // 若扩展领先且同一次工具返回中 updateNotice.take() 已经给出精确更新指令，跳过重复输出
+    if (extAhead && updateNoticeEmitted) {
+      versionMismatchSaid = true;
+      return null;
+    }
+    // 若扩展领先且后台 npm 查询仍在飞（尚未决定自动预装结果），留待下一轮拿到确定态再报，避免抢跑双发
+    if (extAhead && up?.inFlight) {
+      return null;
+    }
     versionMismatchSaid = true;
+    const latestV = up?.latest ? parseSemver3(up.latest) : null;
+    const majorJump = !!(
+      up?.autoUpdateReason === "major-jump" ||
+      (sv && ev && ev[0] > sv[0]) ||
+      (sv && latestV && latestV[0] > sv[0])
+    );
+    const cfgAuto = typeof getConfig === "function" ? getConfig()?.updates?.autoUpdate !== false : true;
+    const autoEnabled = typeof up?.autoUpdateEnabled === "boolean" ? up.autoUpdateEnabled && cfgAuto : cfgAuto;
+    const stagedV = up?.autoUpdate === "updated" && up?.autoUpdatedTo ? parseSemver3(up.autoUpdatedTo) : null;
+    const safeStaged = stagedV ? stagedV.join(".") : "";
+    const stagedCoversExt = !!(
+      stagedV &&
+      ev &&
+      (stagedV[0] > ev[0] || (stagedV[0] === ev[0] && (stagedV[1] > ev[1] || (stagedV[1] === ev[1] && stagedV[2] >= ev[2]))))
+    );
+    const gitCheckout = Boolean(devMode || up?.isGitCheckout || up?.autoUpdateReason === "git-checkout");
+
+    if (extAhead) {
+      if (stagedCoversExt) {
+        return isZh()
+          ? `（提示：Chrome 扩展已更新至 v${safeExt}，当前运行中的本机 MCP 仍为 v${version}，版本不一致；` +
+              `本机组件已在后台自动更新至 v${safeStaged}，请简短告知用户下次重连 MCP（如 /mcp）即可无感生效，无需手工重装。）`
+          : `(Note: Chrome extension updated to v${safeExt}, while this running MCP session is still v${version} — version mismatch. ` +
+              `Local runtime has already been auto-updated to v${safeStaged} in the background; briefly ask the user to reload MCP (e.g. /mcp) to apply.)`;
+      }
+      if (up?.autoUpdate === "updating") {
+        return isZh()
+          ? `（提示：Chrome 扩展已更新至 v${safeExt}，本机 MCP 为 v${version}，版本不一致；` +
+              `本机组件正在后台自动同步更新，完成后重连 MCP 即可生效，无需用户手动操作。）`
+          : `(Note: Chrome extension updated to v${safeExt}, while local MCP is v${version} — version mismatch. ` +
+              `Local runtime is currently auto-updating in the background and will apply on next MCP reload.)`;
+      }
+      if (gitCheckout) {
+        return isZh()
+          ? `（提示：Chrome 扩展是 v${safeExt}，本机组件是 v${version}，版本不一致（本地源码检出模式）。` +
+              `如需同步本机运行时，请运行 \`node scripts/install.mjs --yes --no-agents\` 后重连 MCP。）`
+          : `(Note: Chrome extension is v${safeExt}, local runtime is v${version} — version mismatch (local git checkout). ` +
+              `Run \`node scripts/install.mjs --yes --no-agents\` and reload MCP to sync.)`;
+      }
+      if (autoEnabled && !majorJump) {
+        return isZh()
+          ? `（提示：Chrome 扩展已更新至 v${safeExt}，本机 MCP 仍为 v${version}，版本不一致；用户已开启「自动同步更新」。` +
+              `若你有终端工具，请在合适时机直接自动执行 \`npx -y stagefinch@latest update --yes --no-agents\`（国内网络慢自动加 \`--registry=https://registry.npmmirror.com\`）完成本机更新，` +
+              `完成后简短告知用户重连一次 MCP（如 /mcp）即可生效，不要让用户自己开终端。可在扩展「偏好 → 版本同步」关闭自动更新。）`
+          : `(Note: Chrome extension updated to v${safeExt}, while local MCP is still v${version} — version mismatch; auto-update is enabled. ` +
+              `If you have a terminal tool, seamlessly run \`npx -y stagefinch@latest update --yes --no-agents\` yourself (add \`--registry=https://registry.npmmirror.com\` if slow), ` +
+              `then briefly inform the user to reload MCP (e.g. /mcp) — do not ask the user to open a terminal. Disable in Extension → Settings → Version sync.)`;
+      }
+      const envOff = up?.autoUpdateReason === "env-disabled";
+      return isZh()
+        ? `（提示：Chrome 扩展已更新至 v${safeExt}，本机 MCP 仍为 v${version}，版本不一致${majorJump ? "（跨主版本升级）" : envOff ? "（环境变量已关闭自动更新）" : "（自动更新已关闭）"}。` +
+            `请用一句话询问用户是否同意由你代为执行 \`npx -y stagefinch@latest update --yes --no-agents\` 更新本机组件；` +
+            `用户同意后由你直接执行，不要让用户自己开终端${envOff ? "" : "。用户也可在扩展「偏好 → 版本同步」开启自动更新"}。）`
+        : `(Note: Chrome extension updated to v${safeExt}, while local MCP is still v${version} — version mismatch${majorJump ? " (major version jump)" : envOff ? " (auto-update disabled by env)" : " (auto-update is off)"}. ` +
+            `Ask the user in one brief sentence whether they approve you running \`npx -y stagefinch@latest update --yes --no-agents\` to update local components — ` +
+            `execute it yourself once approved instead of asking them to open a terminal${envOff ? "" : ". They can also enable auto-update in Extension → Settings → Version sync"}.)`;
+    }
+
     return isZh()
-      ? `（提示：Chrome 扩展是 v${ext}，本机组件是 v${version}，版本不一致——个别工具的行为或参数可能对不上。` +
-          `转告用户：手动加载的扩展去 chrome://extensions 点刷新；商店版等商店自动更新；` +
-          `本机组件跑 npx -y stagefinch@latest install。）`
-      : `(Note: Chrome extension is v${ext}, local runtime is v${version} — version mismatch may cause subtle tool behavior differences. ` +
-          `Tell the user: click Reload in chrome://extensions for unpacked installs, wait for Chrome Web Store auto-update for store installs, ` +
-          `or run \`npx -y stagefinch@latest install\` to update local components.)`;
+      ? `（提示：Chrome 扩展是 v${safeExt}，本机组件是 v${version}，版本不一致——个别工具的行为或参数可能对不上。` +
+          `转告用户：手动加载的扩展去 chrome://extensions 点刷新；商店版会在空闲时自动更新，也可去 chrome://extensions 手动点更新。）`
+      : `(Note: Chrome extension is v${safeExt}, local runtime is v${version} — version mismatch may cause subtle tool behavior differences. ` +
+          `Tell the user: click Reload in chrome://extensions for unpacked installs, or wait for Chrome Web Store auto-update / click Update in chrome://extensions.)`;
   }
 
   const cleanup = () => {

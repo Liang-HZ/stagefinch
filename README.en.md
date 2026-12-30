@@ -36,10 +36,10 @@ Stagefinch (formerly Agent in Chrome) connects your local AI coding agents (Clau
 **No pre-installed skill required.** Paste this single line into Claude Code, Cursor, Windsurf, Codex, Antigravity, Gemini CLI, Trae, WorkBuddy, or **any** MCP-compatible client:
 
 ```text
-Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it.
+Install and connect Stagefinch for me: run `npx -y stagefinch@latest guide` (if you have no terminal or lack node/npx, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and complete the full setup and self-check yourself — if any prerequisite is missing, ask only for my approval and install it yourself; do not ask me to open a terminal or download installers.
 ```
 
-Your agent checks Node.js, installs the local bridge from npm (zero GitHub dependency), registers MCP across 19 built-in clients or autonomously configures any unlisted client, links the `stagefinch` skill, and hands you the single Chrome Web Store link (or offline unpacked fallback) to click.
+Your agent locates or bootstraps an isolated, zero-`sudo` Node.js LTS runtime in `~/.stagefinch/node` (removed automatically on `uninstall`), installs the local bridge from npm, registers MCP across 19 built-in clients or autonomously configures any unlisted client, links the `stagefinch` skill, verifies the bridge, and hands you only the 1-click Chrome Web Store link (if not installed yet).
 
 ### Option B: 30-second manual setup (in either order, no Chrome restart)
 

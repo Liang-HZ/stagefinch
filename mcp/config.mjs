@@ -67,6 +67,9 @@ export const DEFAULTS = Object.freeze({
     shareHostHints: true,
     profiles: Object.freeze({}),
   }),
+  updates: Object.freeze({
+    autoUpdate: true,
+  }),
 });
 
 const clone = (o) => JSON.parse(JSON.stringify(o));
@@ -214,7 +217,29 @@ export function normalize(raw) {
     }
   }
 
-  for (const k of Object.keys(raw)) if (!["version", "tools", "chromeProfiles"].includes(k)) problems.push(`不认识的字段 ${k}（已忽略）`);
+  const up = raw.updates;
+  if (up !== undefined) {
+    if (up === null || typeof up !== "object" || Array.isArray(up)) {
+      return { value: null, problems: ["updates 得是对象"], notes };
+    }
+    if (up.autoUpdate !== undefined) {
+      if (typeof up.autoUpdate !== "boolean") {
+        return {
+          value: null,
+          problems: [`updates.autoUpdate 得是布尔值，收到 ${JSON.stringify(up.autoUpdate)}`],
+          notes,
+        };
+      }
+      out.updates.autoUpdate = up.autoUpdate;
+    }
+    for (const uk of Object.keys(up)) {
+      if (uk !== "autoUpdate") {
+        problems.push(`不认识的字段 updates.${uk}（已忽略）`);
+      }
+    }
+  }
+
+  for (const k of Object.keys(raw)) if (!["version", "tools", "chromeProfiles", "updates"].includes(k)) problems.push(`不认识的字段 ${k}（已忽略）`);
 
   return { value: out, problems, notes };
 }

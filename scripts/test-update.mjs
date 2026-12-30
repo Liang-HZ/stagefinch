@@ -439,7 +439,7 @@ console.log("\n\x1b[1m后台自动更新引擎（mcp/auto-update.mjs）\x1b[0m")
 
   // 1. 正常同主版本后台触发 + 精确版本 + --yes --no-agents + 退出核对
   {
-    const dir = mkTmp();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-upd-pref-"));
     try {
       let diskVersion = "0.57.2";
       let spawned = null;
@@ -477,7 +477,7 @@ console.log("\n\x1b[1m后台自动更新引擎（mcp/auto-update.mjs）\x1b[0m")
 
   // 2. 护栏：跨主版本、git 检出、环境变量关闭、磁盘已预装均不拉起子进程
   {
-    const dir = mkTmp();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-upd-pref-"));
     try {
       let spawns = 0;
       const countSpawn = () => { spawns++; return { pid: 1 }; };
@@ -503,7 +503,7 @@ console.log("\n\x1b[1m后台自动更新引擎（mcp/auto-update.mjs）\x1b[0m")
 
   // 3. 24h 节流 vs 扩展领先触发 + 15m 失败退避 + 死进程锁恢复
   {
-    const dir = mkTmp();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-upd-pref-"));
     try {
       let clock = 1_700_000_000_000;
       let spawns = 0;
@@ -563,7 +563,7 @@ console.log("\n\x1b[1m后台自动更新引擎（mcp/auto-update.mjs）\x1b[0m")
     delete process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
     delete process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
     delete process.env.CI;
-    const dir = mkTmp();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-upd-pref-"));
     try {
       let diskVersion = "0.57.2";
       let spawnOpts = null;
@@ -1483,6 +1483,90 @@ console.log("\n\x1b[1mi18n（mcp/i18n.mjs）与 update 双语 / --help / 未知�
     check("STAGEFINCH_LANG=en: createUpdateNotice.take() 为纯英文且含 npx -y stagefinch@latest update", /New version 0\.66\.0 available/.test(msg || "") && msg.includes("npx -y stagefinch@latest update") && !hasCjk(msg), String(msg));
     if (prevNew !== undefined) process.env.STAGEFINCH_NO_UPDATE_NOTIFIER = prevNew;
     if (prevOld !== undefined) process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prevOld;
+    if (prevCI !== undefined) process.env.CI = prevCI;
+  }
+}
+
+console.log("\n\x1b[1mUI 自动更新偏好（updates.autoUpdate）与 Agent 感知更新指令\x1b[0m");
+{
+  const prevNew = process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
+  const prevOld = process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+  const prevAuto = process.env.STAGEFINCH_NO_AUTO_UPDATE;
+  const prevCI = process.env.CI;
+  delete process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
+  delete process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+  delete process.env.STAGEFINCH_NO_AUTO_UPDATE;
+  delete process.env.CI;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-upd-pref-"));
+  try {
+    let autoEnabled = false;
+    let spawns = 0;
+    const auto = createAutoUpdater({
+      current: "0.66.1",
+      dataDir: dir,
+      isGitCheckout: false,
+      env: {},
+      getConfig: () => ({ updates: { autoUpdate: autoEnabled } }),
+      readRuntimeVersion: () => "0.66.1",
+      spawnUpdater: () => {
+        spawns++;
+        return null; // 模拟后台拉包失败，验证 Agent 指令分支
+      },
+    });
+
+    // (1) 关闭 UI 自动更新：不 spawn 后台子进程，扩展领先时给 Agent 下发「先问用户是否批准，批准后由你代装」指令
+    const nOff = createUpdateNotice({
+      current: "0.66.1",
+      fetcher: async () => "0.67.0",
+      autoUpdater: auto,
+      getConfig: () => ({ updates: { autoUpdate: autoEnabled } }),
+      lang: "zh",
+    });
+    nOff.onExtensionVersion("0.67.0");
+    await new Promise((r) => setTimeout(r, 15));
+    const snapOff = nOff.snapshot();
+    const msgOff = nOff.take();
+    check(
+      "updates.autoUpdate=false 时不自动 spawn 后台子进程，snapshot.autoUpdateEnabled=false，并指令 Agent 先询问用户批准",
+      spawns === 0 &&
+        snapOff.autoUpdate === "disabled" &&
+        snapOff.autoUpdateEnabled === false &&
+        typeof msgOff === "string" &&
+        msgOff.includes("询问用户") &&
+        msgOff.includes("--yes --no-agents") &&
+        msgOff.includes("不要让用户自己开终端"),
+      JSON.stringify({ spawns, snapOff, msgOff })
+    );
+
+    // (2) 开启 UI 自动更新但后台拉包失败：指令 Agent 直接自动执行 npm 更新（含 npmmirror 兜底）
+    autoEnabled = true;
+    const nOn = createUpdateNotice({
+      current: "0.66.1",
+      fetcher: async () => "0.67.0",
+      autoUpdater: auto,
+      getConfig: () => ({ updates: { autoUpdate: autoEnabled } }),
+      lang: "zh",
+    });
+    nOn.onExtensionVersion("0.67.0");
+    await new Promise((r) => setTimeout(r, 15));
+    const snapOn = nOn.snapshot();
+    const msgOn = nOn.take();
+    check(
+      "updates.autoUpdate=true 且后台预装失败时，snapshot.autoUpdateEnabled=true，指令 Agent 直接自动执行更新",
+      spawns === 1 &&
+        snapOn.autoUpdate === "failed" &&
+        snapOn.autoUpdateEnabled === true &&
+        typeof msgOn === "string" &&
+        msgOn.includes("直接自动代为执行") &&
+        msgOn.includes("--yes --no-agents") &&
+        msgOn.includes("registry.npmmirror.com"),
+      JSON.stringify({ spawns, snapOn, msgOn })
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    if (prevNew !== undefined) process.env.STAGEFINCH_NO_UPDATE_NOTIFIER = prevNew;
+    if (prevOld !== undefined) process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prevOld;
+    if (prevAuto !== undefined) process.env.STAGEFINCH_NO_AUTO_UPDATE = prevAuto;
     if (prevCI !== undefined) process.env.CI = prevCI;
   }
 }

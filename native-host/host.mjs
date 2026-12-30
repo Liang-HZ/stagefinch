@@ -18,6 +18,8 @@ const RAW_SOCK = process.env.STAGEFINCH_SOCK !== undefined ? process.env.STAGEFI
 const SOCK = RAW_SOCK || path.join(os.homedir(), ".stagefinch", "bridge.sock");
 const LOG = path.join(os.homedir(), ".stagefinch", "host.log");
 const PING_MS = 20_000;
+const CHROME_PING_MISS_MAX = 3;
+const HOST_STARTED_AT = Date.now();
 const RECONNECT_MS = 1_000;
 const STABILITY_MS = 1_500;
 /**
@@ -260,6 +262,9 @@ let lastProfileState = null;
  * 对面无从「拒绝令牌」，走到那条分支的只可能是旧版本的主。别当成常规路径读。
  */
 let authWarned = false;
+let superseded = false;
+let lastChromeRxAt = Date.now();
+let missedChromePings = 0;
 
 /**
  * 「到 agent 那条 socket 通不通」。
@@ -396,12 +401,15 @@ function connectSocket() {
     if (greeted || s.destroyed) return;
     greeted = true;
     provedWith = snonce || null;
-    const frame = { type: "hello", role: "host", pid: process.pid };
+    const frame = { type: "hello", role: "host", pid: process.pid, hostStartedAt: HOST_STARTED_AT };
     if (typeof lastExtHello?.profileId === "string" && lastExtHello.profileId) {
       frame.profileId = lastExtHello.profileId;
     }
     if (typeof lastExtHello?.runtimeId === "string" && lastExtHello.runtimeId) {
       frame.runtimeId = lastExtHello.runtimeId;
+    }
+    if (typeof lastExtHello?.bootedAt === "number" && Number.isFinite(lastExtHello.bootedAt)) {
+      frame.bootedAt = lastExtHello.bootedAt;
     }
     if (snonce) {
       frame.nonce = cnonce;
@@ -518,6 +526,44 @@ function connectSocket() {
         }
         continue;
       }
+      // 同 runtimeId 已有更新的 host 进程在线接管：仅在通过反向证明（管道上 verified）后才接受，
+      // 防止 Windows 命名管道未认证抢占者伪造 host-superseded 静音驱逐。
+      if (msg.type === "host-superseded") {
+        if (ENDPOINT_IS_PIPE && !verified) {
+          if (!dropWarned) {
+            dropWarned = true;
+            log("丢弃未验明正身的对端发来的帧（之后同类不再记）: host-superseded");
+          }
+          continue;
+        }
+        superseded = true;
+        dropped = true;
+        const by = Number.isInteger(msg.byPid) ? `（已由新 host pid=${msg.byPid} 接管）` : "";
+        log(`同配置已有更新的 host 进程在线${by}，当前旧进程自动退出`);
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        clearTimeout(hsTimer);
+        if (stabilityTimer) {
+          clearTimeout(stabilityTimer);
+          stabilityTimer = null;
+        }
+        if (legacyTimer) {
+          clearTimeout(legacyTimer);
+          legacyTimer = null;
+        }
+        if (initialPipeTimer) {
+          clearTimeout(initialPipeTimer);
+          initialPipeTimer = null;
+        }
+        if (sock === s) sock = null;
+        outboundReady = false;
+        try {
+          s.destroy();
+        } catch {}
+        process.exit(0);
+      }
       // 冲突通知：扩展侧即将轮换 profileId 并重发新 hello，清掉旧 profile-state 避免重放陈账
       if (msg.type === "profile-id-conflict") {
         lastProfileState = null;
@@ -556,7 +602,7 @@ function connectSocket() {
   const drop = (why) => {
     // 'error' 和 'close' 会各来一次同一件事。以前没有这个闸，所以每次失败记两行——
     // 空转期日志 2 行/秒就是这么来的
-    if (dropped) return;
+    if (dropped || superseded) return;
     dropped = true;
     clearTimeout(hsTimer);
     if (stabilityTimer) {
@@ -617,6 +663,8 @@ function scheduleReconnect() {
 // ------------------------------------------------------------------- 转发
 
 function onFromExtension(msg) {
+  lastChromeRxAt = Date.now();
+  missedChromePings = 0;
   if (msg.type === "pong") return; // 保活回执，不用往上传
   // 存一份，之后每个新连上来的 agent 都补发（见 lastExtHello / lastProfileState）
   if (msg.type === "hello" && msg.role === "extension") {
@@ -704,6 +752,13 @@ function onFromExtension(msg) {
             }
             next.chromeProfiles = mergedCp;
           }
+        } else if (k === "updates") {
+          if (patch.updates === null || typeof patch.updates !== "object" || Array.isArray(patch.updates)) {
+            next.updates = patch.updates;
+          } else {
+            const curUp = next.updates && typeof next.updates === "object" ? next.updates : cfgMod.defaults().updates;
+            next.updates = { ...curUp, ...patch.updates };
+          }
         } else {
           next[k] = patch[k];
         }
@@ -740,8 +795,18 @@ function onFromExtension(msg) {
   }
 }
 
-// 入站消息会重置 SW 的 30s 空闲计时器 —— 这是让连接活下去的关键
-setInterval(() => toChrome({ type: "ping" }), PING_MS).unref?.();
+// 入站消息会重置 SW 的 30s 空闲计时器 —— 这是让连接活下去的关键；
+// 同时做 Chrome 侧心跳看门狗：连续 3 次 20s 心跳均无扩展入站帧（含 pong）且静默 >=60s（第 4 拍 ~80s 触发），
+// 说明 Chrome 已丢弃旧 SW 却未关 stdin 管道，主动退出避免僵尸进程空转。
+setInterval(() => {
+  if (superseded) return;
+  if (missedChromePings >= CHROME_PING_MISS_MAX && Date.now() - lastChromeRxAt >= PING_MS * CHROME_PING_MISS_MAX) {
+    log(`连续 ${missedChromePings} 次未收到扩展心跳响应（疑似孤儿进程），主动退出`);
+    process.exit(0);
+  }
+  missedChromePings++;
+  toChrome({ type: "ping" });
+}, PING_MS).unref?.();
 
 log(`host 启动 pid=${process.pid} sock=${SOCK}`);
 connectSocket();

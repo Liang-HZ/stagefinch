@@ -165,6 +165,10 @@ const EXT_FILES = [
  * git 检出的用户仍指仓库目录：改代码点刷新的开发流不该多一层拷贝。
  */
 const EXT_STABLE_DIR = path.join(DATA_DIR, "extension");
+// 零 Node.js 机器由 AGENT_INSTALL.md 引导装入的独立用户态 Node.js 运行时（免 sudo）。
+// 仅在存在 .stagefinch-managed 标记文件时才归卸载器清理，绝不误删用户自建目录。
+const MANAGED_NODE_DIR = path.join(DATA_DIR, "node");
+const MANAGED_NODE_MARKER = path.join(MANAGED_NODE_DIR, ".stagefinch-managed");
 const IS_GIT_CHECKOUT = fs.existsSync(path.join(ROOT, ".git"));
 /*
  * 「重装一遍」这句话该怎么敲，取决于用户是怎么装的——**每一条修复提示都必须用这个常量**。
@@ -2130,17 +2134,19 @@ function doManagedCli() {
     ok(L(`已清理旧版 CLI 入口 ${LEGACY_MANAGED_CLI_PATH}`, `Cleaned legacy CLI wrapper ${LEGACY_MANAGED_CLI_PATH}`));
   }
   if (!fs.existsSync(LOCAL_BIN_DIR)) return;
+  const nodeDir = path.dirname(RUNTIME.command);
   let execLine;
   if (IS_GIT_CHECKOUT) {
     const binEntry = path.join(ROOT, "bin", "stagefinch.mjs");
     execLine = `exec ${shq(RUNTIME.command)} ${shq(binEntry)} "$@"`;
   } else {
-    const npxBin = path.join(path.dirname(RUNTIME.command), "npx");
+    const npxBin = path.join(nodeDir, "npx");
     if (!fs.existsSync(npxBin)) return;
     execLine = `exec ${shq(npxBin)} -y ${shq(PKG_NAME)} "$@"`;
   }
   const body = `#!/bin/sh
 ${MANAGED_CLI_MARKER}
+export PATH=${shq(nodeDir)}"\${PATH:+:$PATH}"
 ${execLine}
 `;
   let existing = null;
@@ -2578,6 +2584,17 @@ function doLeftovers() {
   }
 
   doManagedCli();
+
+  if (fs.existsSync(MANAGED_NODE_MARKER)) {
+    removeAndReport(
+      L("托管 Node.js 运行时", "managed Node.js runtime"),
+      MANAGED_NODE_DIR,
+      L(
+        "若当前卸载命令正使用该目录里的 node.exe（Windows 文件锁），待进程退出后手动删掉这个目录即可。",
+        "If this uninstall command is running from that directory's node.exe (Windows file lock), delete this directory after exit."
+      )
+    );
+  }
 
   const cookies = countFiles(COOKIE_DIR);
   if (cookies && insideDataDir(COOKIE_DIR))

@@ -6,8 +6,8 @@
   const STORAGE_KEY = "stagefinch_lang";
   const INSTALL_CMD = "npx -y stagefinch@latest install";
   const AGENT_PROMPT = {
-    zh: "帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。",
-    en: "Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it.",
+    zh: "帮我安装并接入 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端或缺少 node/npx，直接读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引由你全程自动完成安装与自检；若缺环境请先征得我同意后由你代装，不要让我自己开终端或手工下载。",
+    en: "Install and connect Stagefinch for me: run `npx -y stagefinch@latest guide` (if you have no terminal or lack node/npx, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and complete the full setup and self-check yourself — if any prerequisite is missing, ask only for my approval and install it yourself; do not ask me to open a terminal or download installers.",
   };
 
   function detectLang() {
@@ -80,8 +80,8 @@
       return {
         why: zh ? "未连接到本机桥接组件" : "Local bridge not connected",
         fix: zh
-          ? `在终端运行 ${INSTALL_CMD} 安装本机组件，或复制下方指令交给你的 AI Agent 自动安装。无需重启 Chrome。`
-          : `Run ${INSTALL_CMD} in your terminal, or copy the prompt below for your AI agent. No Chrome restart needed.`,
+          ? `复制下方指令发给你的 AI Agent 自动完成环境准备与安装（或手动在终端运行 ${INSTALL_CMD}）。无需重启 Chrome。`
+          : `Copy the prompt below and send it to your AI agent to handle setup automatically (or run ${INSTALL_CMD} in a terminal). No Chrome restart needed.`,
       };
     }
     const id = d.myId || (typeof chrome !== "undefined" && chrome?.runtime?.id) || (zh ? "(未知)" : "(unknown)");
@@ -90,8 +90,8 @@
         return {
           why: zh ? "找不到 native host 配置" : "Local native host not installed",
           fix: zh
-            ? `在终端运行 ${INSTALL_CMD} 安装本机组件，或把下方指令发给你的 AI Agent 自动安装（git 克隆用户跑 node scripts/install.mjs）。无需重启 Chrome——装完 30 秒内自动重连，点「立即重连」即时生效。`
-            : `Run ${INSTALL_CMD} in your terminal, or send the prompt below to your AI agent (git checkout users: node scripts/install.mjs). No Chrome restart needed — reconnects automatically within 30s, or click Reconnect.`,
+            ? `把下方指令发给你的 AI Agent 自动完成环境与本机桥接安装（或手动在终端运行 ${INSTALL_CMD}；git 克隆用户跑 node scripts/install.mjs）。无需重启 Chrome——装完 30 秒内自动重连，点「立即重连」即时生效。`
+            : `Send the prompt below to your AI agent to install the local bridge automatically (or run ${INSTALL_CMD} in a terminal; git checkout users: node scripts/install.mjs). No Chrome restart needed — reconnects automatically within 30s, or click Reconnect.`,
         };
       case "forbidden":
         return {

@@ -11232,7 +11232,9 @@ const NOT_ATTACHED = "Debugger is not attached to the tab with id: 1";
   check("host 断开不再立即 detach", st.detached.length === 0, JSON.stringify(st.detached));
   check("排了延迟 detach 的 alarm", (st.alarms || []).some((a) => a.name === "aic-late-detach"));
 
-  // 期间 agent 回来了（一条 call）→ 到点也不 detach
+  // 期间 agent 回来了（先重连再收一条 call）→ 到点也不 detach
+  st.chrome.alarms.onAlarm._fire({ name: "aic-keepalive" });
+  await tick();
   st.hostPort.onMessage._fire({ id: "c2", type: "call", tool: "tabs_list", args: {}, session: "s1" });
   await tick();
   check("call 进来时清掉了延迟 detach", (st.alarmClears || []).includes("aic-late-detach"), JSON.stringify(st.alarmClears));
@@ -20660,9 +20662,9 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
     // --- 5. 双语 i18n、弹窗离线恢复卡片、popup-ui data-task-count（零中文泄漏）
     const CJK_RE = /[\u4e00-\u9fff]/;
     const CANON_EN_PROMPT =
-      "Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it.";
+      "Install and connect Stagefinch for me: run `npx -y stagefinch@latest guide` (if you have no terminal or lack node/npx, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and complete the full setup and self-check yourself — if any prerequisite is missing, ask only for my approval and install it yourself; do not ask me to open a terminal or download installers.";
     const CANON_ZH_PROMPT =
-      "帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。";
+      "帮我安装并接入 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端或缺少 node/npx，直接读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引由你全程自动完成安装与自检；若缺环境请先征得我同意后由你代装，不要让我自己开终端或手工下载。";
 
     // (a) EN 已连接（1 活跃会话 2 页 + 1 待认领孤儿组 1 页）：popup-ui.js 走 data-task-count 渲染 #tabcount，EN 零中文泄漏
     const enConn = await runPopupWithStatus(
@@ -22609,6 +22611,71 @@ console.log("\n\x1b[1m通用 Agent 身份扩展状态、标签组回退、identi
         !("client" in p2) &&
         !("sessionTitle" in p2),
       JSON.stringify(stMe.otherSessions)
+    );
+  }
+  // 5) 防同 SW 端口泄漏与僵尸 host 互踢（send 异常必 disconnect 旧 port + 非断开错误回传短错误帧 + 旧 port.onMessage 拦截并 disconnect）
+  {
+    const st = freshState();
+    const T = loadSw(st);
+    await tick(); // 等冷启动异步 hello 落定
+    const oldPort = st.hostPort;
+    let disconnectCalls = 0;
+    const origDisconnect = oldPort.disconnect?.bind(oldPort);
+    oldPort.disconnect = () => {
+      disconnectCalls++;
+      origDisconnect?.();
+    };
+    const origPost = oldPort.postMessage.bind(oldPort);
+    const captured = [];
+    let bigThrown = false;
+    oldPort.postMessage = (m) => {
+      if (!bigThrown && m?.type === "result" && m?.id === "big-1") {
+        bigThrown = true;
+        throw new Error("Message length exceeded maximum allowed length");
+      }
+      captured.push(m);
+      return origPost(m);
+    };
+    // 模拟 result 回传超限：应兜底回传短错误帧，且保住当前健康端口不 disconnect
+    oldPort.onMessage._fire({ id: "big-1", type: "call", tool: "status", args: {}, session: "sBig" });
+    await tick();
+    const fallbackErr = captured.find((m) => m.type === "result" && m.id === "big-1" && m.ok === false);
+    check(
+      "sw.js send() 遇非断开类 postMessage 异常时回传短错误帧并保住端口（不泄漏也不误断）",
+      !!fallbackErr && /扩展回传结果失败/.test(fallbackErr.error || "") && disconnectCalls === 0,
+      JSON.stringify({ fallbackErr, disconnectCalls })
+    );
+
+    // 模拟彻底断开类异常：必须显式调用 oldPort.disconnect() 避免孤儿 host.mjs 存活
+    oldPort.postMessage = () => {
+      throw new Error("Attempting to use a disconnected port object");
+    };
+    oldPort.onMessage._fire({ id: "dead-1", type: "call", tool: "status", args: {}, session: "sDead" });
+    await tick();
+    check("sw.js send() 放弃 S.port 前显式调用 port.disconnect()", disconnectCalls >= 1, `disconnectCalls=${disconnectCalls}`);
+
+    // 旧 port 若仍投递 onMessage（如 cluster-state / ping），必须被拦截并再次 disconnect，绝不污染状态
+    const beforeDis = disconnectCalls;
+    oldPort.onMessage._fire({ type: "agent-link", up: false });
+    await tick();
+    check("sw.js 过期 port.onMessage 触发守卫并主动 disconnect", disconnectCalls > beforeDis, `before=${beforeDis} after=${disconnectCalls}`);
+    void T;
+  }
+
+  // 6) popup.html 状态栏不把「立即重连」压成竖排 + 偏好页自动更新开关 #autoUpdate
+  {
+    const html = fs.readFileSync(path.join(ROOT, "extension", "popup.html"), "utf8");
+    const statusRule = /\.status\s*\{[^}]*\}/.exec(html)?.[0] || "";
+    const reconnectRule = /#reconnect\s*\{[^}]*\}/.exec(html)?.[0] || "";
+    check(
+      "popup.html .status 支持 flex-wrap 且 #reconnect 含 flex: none + white-space: nowrap（防竖排挤压）",
+      /flex-wrap\s*:\s*wrap/.test(statusRule) && /white-space\s*:\s*nowrap/.test(reconnectRule) && /flex\s*:\s*none/.test(reconnectRule),
+      JSON.stringify({ statusRule, reconnectRule })
+    );
+    check(
+      "popup.html 偏好页包含 #autoUpdate 自动更新开关及中英文文案",
+      html.includes('id="autoUpdate"') && html.includes("扩展更新时自动同步更新本机 MCP") && html.includes("Auto-update local MCP when extension updates"),
+      "autoUpdate toggle check"
     );
   }
 }

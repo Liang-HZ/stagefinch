@@ -5,10 +5,10 @@ const SF_I18N = window.stagefinchI18n;
 const INSTALL_CMD = SF_I18N?.INSTALL_CMD || "npx -y stagefinch@latest install";
 const AGENT_PROMPT_ZH =
   SF_I18N?.AGENT_PROMPT?.zh ||
-  "帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。";
+  "帮我安装并接入 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端或缺少 node/npx，直接读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引由你全程自动完成安装与自检；若缺环境请先征得我同意后由你代装，不要让我自己开终端或手工下载。";
 const AGENT_PROMPT_EN =
   SF_I18N?.AGENT_PROMPT?.en ||
-  "Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it.";
+  "Install and connect Stagefinch for me: run `npx -y stagefinch@latest guide` (if you have no terminal or lack node/npx, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and complete the full setup and self-check yourself — if any prerequisite is missing, ask only for my approval and install it yourself; do not ask me to open a terminal or download installers.";
 
 const I18N = {
   zh: {
@@ -37,7 +37,7 @@ const I18N = {
     tabCli: "终端一行命令",
     agentCmd: AGENT_PROMPT_ZH,
     agentHint:
-      "直接发给 Claude Code、Cursor、Windsurf、Codex、Antigravity、Gemini CLI、Trae、WorkBuddy 等任意客户端，它会自动跑完安装、注册 MCP 并配置 Skill。",
+      "直接发给 Claude Code、Cursor、Windsurf、Codex、Antigravity、Gemini CLI、Trae、WorkBuddy 等任意客户端；即使电脑还没装 Node.js，Agent 也会在征得你同意后自动补齐环境并完成安装与自检，无需自己开终端。",
     cliHint:
       "需要 Node.js 18+。自动写入 native host、注册本机已装的 19 家客户端并同步 Skill（改前自动备份、全部可逆）。",
     bridgeWaiting: "正在监听本机桥接… 安装完成并重连 MCP 后自动进入下一步",
@@ -98,7 +98,7 @@ const I18N = {
     tabCli: "1-line terminal command",
     agentCmd: AGENT_PROMPT_EN,
     agentHint:
-      "Paste into Claude Code, Cursor, Windsurf, Codex, Antigravity, Gemini CLI, Trae, or any MCP agent. It installs the bridge, registers MCP, and links the skill automatically.",
+      "Paste into Claude Code, Cursor, Windsurf, Codex, Antigravity, Gemini CLI, Trae, or any MCP agent. Even without Node.js installed, your agent handles missing prerequisites, bridge setup, and verification — no terminal needed.",
     cliHint:
       "Requires Node.js 18+. Writes the native host manifest, auto-configures up to 19 AI clients, and links skills (auto-backed up, fully reversible).",
     bridgeWaiting: "Listening for local bridge… advances automatically once connected",

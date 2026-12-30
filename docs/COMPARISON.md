@@ -52,7 +52,7 @@ If you need your AI agent to interact with **already signed-in web apps, interna
    ```
    Or paste this single prompt into any AI coding agent:
    ```text
-   Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it.
+   Install and connect Stagefinch for me: run `npx -y stagefinch@latest guide` (if you have no terminal or lack node/npx, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and complete the full setup and self-check yourself — if any prerequisite is missing, ask only for my approval and install it yourself; do not ask me to open a terminal or download installers.
    ```
 
 ### Where does Stagefinch store local data, and how are upgrades from *Agent in Chrome* handled?
@@ -82,5 +82,5 @@ Fresh installations are 100% pure Stagefinch: local data and runtime live under 
    ```
    或者直接把下面这句话发给你的任意 AI Agent，让它全自动装好：
    ```text
-   帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。
+   帮我安装并接入 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端或缺少 node/npx，直接读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引由你全程自动完成安装与自检；若缺环境请先征得我同意后由你代装，不要让我自己开终端或手工下载。
    ```

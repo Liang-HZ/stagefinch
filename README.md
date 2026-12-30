@@ -19,7 +19,7 @@ by Liang · [liangai.org](https://liangai.org) · *(formerly Agent in Chrome)*
 </div>
 
 > **English Quick Start** ([full English docs → README.en.md](./README.en.md)): Paste into any AI agent:  
-> ``Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it.``  
+> ``Install and connect Stagefinch for me: run `npx -y stagefinch@latest guide` (if you have no terminal or lack node/npx, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and complete the full setup and self-check yourself — if any prerequisite is missing, ask only for my approval and install it yourself; do not ask me to open a terminal or download installers.``  
 > Or manual 2-step setup: install the [Chrome Web Store extension](https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml), then run `npx -y stagefinch@latest install` (Node.js 18+).
 
 ---
@@ -41,10 +41,10 @@ Stagefinch（原名 Agent in Chrome）把你本机的 AI agent（Claude Code、C
 **无需预装任何 skill**，把下面这句话发给你的任意 AI agent（Claude Code / Cursor / Windsurf / Codex / Antigravity / Gemini CLI / Trae / WorkBuddy 或任意其他 MCP 客户端）：
 
 ```text
-帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。
+帮我安装并接入 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端或缺少 node/npx，直接读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引由你全程自动完成安装与自检；若缺环境请先征得我同意后由你代装，不要让我自己开终端或手工下载。
 ```
 
-agent 会自动完成环境检查、本机桥接安装、19 家内置客户端或任意未收录客户端的自主配置与 skill 同步（离线不依赖 GitHub），只把唯一需要你点 1 下的 Chrome 应用商店链接（或无商店离线解压路径）发给你。
+agent 会自动探测或补齐缺失的 Node.js 运行时（免 `sudo` 独立装入 `~/.stagefinch/node`，卸载时一并清理）、完成本机桥接安装、19 家内置客户端或任意未收录客户端的自主配置与自检（离线不依赖 GitHub），只把唯一需要你点 1 下的 Chrome 应用商店链接（或无商店离线解压路径）发给你。
 
 ### 方式 B：自己手动两步装（30 秒，先后顺序随意，不用重启 Chrome）
 

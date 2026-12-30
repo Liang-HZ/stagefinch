@@ -234,6 +234,7 @@ export function defaultSpawnUpdater({
 export function createAutoUpdater({
   current,
   env = process.env,
+  getConfig = null,
   dataDir = defaultDataDir(env),
   isGitCheckout = isRunningFromGitCheckout(),
   now = () => Date.now(),
@@ -249,6 +250,16 @@ export function createAutoUpdater({
   const lockPath = path.join(dataDir, "auto-update.lock");
   const statePath = path.join(dataDir, "auto-update.json");
   const logPath = path.join(dataDir, "auto-update.log");
+
+  const isEnabled = () => {
+    if (autoUpdateDisabled(env)) return false;
+    if (typeof getConfig === "function") {
+      try {
+        if (getConfig()?.updates?.autoUpdate === false) return false;
+      } catch {}
+    }
+    return true;
+  };
 
   const state = {
     status: autoUpdateDisabled(env) ? "disabled" : "idle",
@@ -267,7 +278,7 @@ export function createAutoUpdater({
         } catch {}
       }
     }
-    return { ...state };
+    return { ...state, enabled: isEnabled(), isGitCheckout: Boolean(isGitCheckout) };
   };
   const setState = (patch) => {
     Object.assign(state, patch);
@@ -319,12 +330,16 @@ export function createAutoUpdater({
     if (!safe || !isNewer(safe, current)) {
       return { started: false, ...snapshot() };
     }
+    if (isGitCheckout) {
+      setState({ status: "skipped", targetVersion: safe, reason: "git-checkout" });
+      return { started: false, ...snapshot() };
+    }
     if (autoUpdateDisabled(env)) {
       setState({ status: "disabled", targetVersion: safe, reason: "env-disabled" });
       return { started: false, ...snapshot() };
     }
-    if (isGitCheckout) {
-      setState({ status: "skipped", targetVersion: safe, reason: "git-checkout" });
+    if (!isEnabled()) {
+      setState({ status: "disabled", targetVersion: safe, reason: "config-disabled" });
       return { started: false, ...snapshot() };
     }
     if (isMajorJump(safe, current)) {
@@ -407,5 +422,5 @@ export function createAutoUpdater({
     return { started: true, ...snapshot() };
   }
 
-  return { maybeTrigger, snapshot };
+  return { maybeTrigger, snapshot, isEnabled };
 }

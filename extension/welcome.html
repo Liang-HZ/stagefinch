@@ -594,10 +594,10 @@
 
     <div id="paneAgent">
       <div class="cmd-card">
-        <code class="cmd-code" id="agentCmd">帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。</code>
+        <code class="cmd-code" id="agentCmd">帮我安装并接入 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端或缺少 node/npx，直接读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引由你全程自动完成安装与自检；若缺环境请先征得我同意后由你代装，不要让我自己开终端或手工下载。</code>
         <button class="btn-primary" id="copyAgent" type="button">复制</button>
       </div>
-      <p class="hint" id="agentHint">直接发给 Claude Code、Cursor、Windsurf、Codex、Antigravity、Gemini CLI 等任意 AI 客户端，它会替你完成安装、注册 MCP 并配置 Skill。</p>
+      <p class="hint" id="agentHint">直接发给 Claude Code、Cursor、Windsurf、Codex、Antigravity、Gemini CLI 等任意 AI 客户端；即使电脑还没装 Node.js，Agent 也会在征得你同意后自动补齐环境并完成安装与自检，无需自己开终端。</p>
     </div>
 
     <div id="paneCli" hidden>

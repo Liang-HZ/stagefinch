@@ -1933,6 +1933,92 @@ section("E2. 旧版扩展（hello 不带 profileId）向后兼容与混合共存
   }
 }
 
+// E5: 同 runtimeId 异 PID 并发（如旧 host 端口泄漏）：新进程接管时发 host-superseded 让旧进程干净退出，
+// 老进程反扑时被拒绝绝不反踢活进程，杜绝 4s 互踢死循环
+{
+  const box = makeBox("e5-same-runtime-supersede");
+  const S = startServer(box, "supersede-owner");
+  await S.init();
+  await until(() => sockUp(box.sock));
+
+  // (a) 两个真实 host.mjs 子进程，携带完全相同的 profileId + runtimeId（模拟同 SW 端口泄漏）
+  const h1 = spawnRealHost(box, {
+    profileId: "p_work01",
+    runtimeId: "rt-shared-work",
+    version: "0.66.1",
+    meta: { label: "工作" },
+  });
+  await until(() => h1.linkUps >= 1, 5000);
+  await sleep(60); // 确保 h2 的 HOST_STARTED_AT 严格大于 h1
+  let h1ExitCode = null;
+  h1.p.once("exit", (code) => {
+    h1ExitCode = code;
+  });
+
+  const h2 = spawnRealHost(box, {
+    profileId: "p_work01",
+    runtimeId: "rt-shared-work",
+    version: "0.66.1",
+    meta: { label: "工作" },
+  });
+  await until(() => h2.linkUps >= 1 && h1ExitCode !== null, 5000);
+  await sleep(300);
+  check(
+    "E5a: 同 runtimeId 新 host.mjs 接入后，旧 host.mjs 收到 host-superseded 并以 exit 0 主动退出，新 host 持续稳定在线",
+    h1ExitCode === 0 && h2.linkUps >= 1 && h2.linkDrops === 0 && !h2.p.killed && h2.p.exitCode === null,
+    JSON.stringify({ h1ExitCode, h2LinkUps: h2.linkUps, h2LinkDrops: h2.linkDrops, h2Exit: h2.p.exitCode })
+  );
+
+  // (b) 模拟老进程（hostStartedAt 更旧、不同 pid）反扑重连：必须被 host-superseded 拒绝且绝不踢掉活着的 h2
+  const zombieFrames = [];
+  let zombieClosed = false;
+  const zConn = net.createConnection(ep(box.sock));
+  let zBuf = "";
+  const zNonce = handshakeNonce();
+  zConn.on("data", (chunk) => {
+    zBuf += chunk.toString("utf8");
+    let idx;
+    while ((idx = zBuf.indexOf("\n")) >= 0) {
+      const line = zBuf.slice(0, idx).trim();
+      zBuf = zBuf.slice(idx + 1);
+      if (!line) continue;
+      const m = JSON.parse(line);
+      zombieFrames.push(m);
+      if (m.type === "challenge" && m.nonce) {
+        zConn.write(
+          JSON.stringify({
+            type: "hello",
+            role: "host",
+            pid: 999888,
+            hostStartedAt: 1000, // 明显早于 h2
+            profileId: "p_work01",
+            runtimeId: "rt-shared-work",
+            nonce: zNonce,
+            proof: handshakeProof(box.token, "client", m.nonce, zNonce),
+          }) + "\n"
+        );
+      }
+    }
+  });
+  zConn.on("close", () => {
+    zombieClosed = true;
+  });
+  await until(() => zombieClosed && zombieFrames.some((f) => f.type === "host-superseded"), 4000);
+  await sleep(200);
+  check(
+    "E5b: 更旧的同 runtimeId host 反扑重连时被 host-superseded 拒绝并关闭，绝不驱逐当前活着的 h2",
+    zombieClosed && zombieFrames.some((f) => f.type === "host-superseded") && h2.linkUps >= 1 && h2.linkDrops === 0 && h2.p.exitCode === null,
+    JSON.stringify({ zombieClosed, types: zombieFrames.map((f) => f.type), h2LinkUps: h2.linkUps, h2LinkDrops: h2.linkDrops })
+  );
+
+  try {
+    zConn.destroy();
+  } catch {}
+  h1.kill();
+  h2.kill();
+  S.kill();
+}
+
 console.log(`\n${failed === 0 ? "\x1b[32m" : "\x1b[31m"}${passed} 通过, ${failed} 失败\x1b[0m`);
 if (failures.length) console.log("失败项：\n  - " + failures.join("\n  - "));
 console.log("");

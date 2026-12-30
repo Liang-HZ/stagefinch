@@ -74,11 +74,12 @@
   .htext { flex: 1; min-width: 0; }
   h1 { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: 0.1px; }
   /* 状态不再占一整条横幅：它 99% 的时间都是「已连接」，一句话跟在名字下面就够 */
-  .status { display: flex; align-items: center; gap: 6px; margin-top: 2px; font-size: 11.5px; color: var(--mut); }
+  .status { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 6px; margin-top: 2px; font-size: 11.5px; color: var(--mut); }
   .status .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--ok); }
   .status #state { color: var(--fg); }
   .status.off .dot { background: var(--bad); }
   .status.off #state { color: var(--bad); font-weight: 600; }
+  #summary { white-space: nowrap; }
   #summary:not(:empty)::before { content: "· "; }
   #version { flex: none; font-size: 11px; color: var(--mut); background: var(--sunk); border-radius: 99px; padding: 2px 8px; }
   .lang-pill {
@@ -461,7 +462,7 @@
   #closeall.danger:hover { background: var(--bad-bg); }
   #closeall.danger.confirm { background: var(--bad-bg); font-weight: 600; }
   #reconnect {
-    margin-left: 6px; padding: 1px 8px; font-size: 11px; border-radius: 99px;
+    flex: none; white-space: nowrap; margin-left: 0; padding: 1px 8px; font-size: 11px; border-radius: 99px;
     border: 1px solid var(--bd); background: var(--sunk); color: var(--fg);
   }
   #reconnect:hover { background: var(--bd2); }
@@ -544,6 +545,16 @@
           </span>
         </label>
       </div>
+    </div>
+    <div class="sec-title" data-zh="版本同步" data-en="Version sync">版本同步</div>
+    <div class="group">
+      <label class="opt">
+        <span class="opt-text">
+          <span class="opt-name" data-zh="扩展更新时自动同步更新本机 MCP" data-en="Auto-update local MCP when extension updates">扩展更新时自动同步更新本机 MCP</span>
+          <span class="hint" data-zh="开启（默认）：Chrome 扩展升级领先于本机 MCP 时，自动后台同步更新；若后台受网络限制未完成，直接指令 AI Agent 自动执行 npm 更新，用户无感。关闭：由 AI Agent 先向你确认后再代为更新。" data-en="On (default): when the Chrome extension updates ahead of local MCP, syncs automatically in the background or instructs your AI agent to run the npm update seamlessly. Off: your AI agent asks for confirmation first.">开启（默认）：Chrome 扩展升级领先于本机 MCP 时，自动后台同步更新；若后台受网络限制未完成，直接指令 AI Agent 自动执行 npm 更新，用户无感。关闭：由 AI Agent 先向你确认后再代为更新。</span>
+        </span>
+        <span class="switch"><input type="checkbox" id="autoUpdate" checked /><span class="track"></span></span>
+      </label>
     </div>
     <span id="cfghint"></span>
     <div class="drag-hint"><span data-zh="写入 " data-en="Saved to ">写入 </span><code class="path">~/.stagefinch/config.json</code><span data-zh="，即时生效。" data-en=" — takes effect immediately.">，即时生效。</span></div>

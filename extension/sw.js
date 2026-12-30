@@ -21,7 +21,7 @@ import { actTools } from "./sw/tools-act.js";
 import { debugTools } from "./sw/tools-debug.js";
 import { handleDebuggerEvent } from "./sw/network-and-redact.js";
 
-const VERSION = "0.66.1";
+const VERSION = "0.67.0";
 S.version = VERSION;
 if (!S.runtimeId) S.runtimeId = genRuntimeId();
 
@@ -241,18 +241,37 @@ function explainDisconnect(raw) {
 }
 
 function send(msg) {
-  if (!S.port) return false;
+  const port = S.port;
+  if (!port) return false;
   try {
-    S.port.postMessage(msg);
+    port.postMessage(msg);
     return true;
   } catch (e) {
-    // 这里正是「通道已经断了，只是 onDisconnect 还没送到」。不记一笔的话，弹窗上
-    // lastDisconnect 还停在上一次的原因（或者干脆是 null），用户看到的是「已连接」
-    // 而实际一个字都发不出去（2026-09-02）
-    lastDisconnect = explainDisconnect(String(e?.message || e));
-    S.port = null;
-    S.clusterState = null;
-    agentLinkUpAt = null;
+    const raw = String(e?.message || e);
+    // 载荷超限 / 序列化失败等非断开错误时，原生端口本身仍然健康：
+    // 先尝试回传短小错误帧，保住端口不泄漏也不让调用干等超时；连兜底帧都发不出时才断开释放。
+    if (!/disconnected/i.test(raw) && msg && typeof msg === "object" && msg.type === "result" && msg.id != null) {
+      try {
+        port.postMessage({
+          type: "result",
+          id: msg.id,
+          ok: false,
+          error: `扩展回传结果失败（${raw}），请缩小单次返回体积后重试`,
+        });
+        return false;
+      } catch {}
+    }
+    // 放弃 S.port 前先清空引用再显式 disconnect 旧 port（避免测试 mock 同步触发 onDisconnect 重入），
+    // 确保旧 host.mjs 收到 EOF 退出，不会在同一 SW 内继续存活并与新 host 携带相同 runtimeId 永久互踢。
+    lastDisconnect = explainDisconnect(raw);
+    if (S.port === port) {
+      S.port = null;
+      S.clusterState = null;
+      agentLinkUpAt = null;
+    }
+    try {
+      port.disconnect();
+    } catch {}
     return false;
   }
 }
@@ -337,6 +356,12 @@ function connect(hostName = HOST_NAME, { allowLegacyFallback = true, passiveProb
   agentUp = true;
   agentLinkUpAt = Date.now();
   port.onMessage.addListener((msg) => {
+    if (S.port !== port) {
+      try {
+        port.disconnect();
+      } catch {}
+      return;
+    }
     receivedHostMessage = true;
     return onHostMessage(msg);
   });
